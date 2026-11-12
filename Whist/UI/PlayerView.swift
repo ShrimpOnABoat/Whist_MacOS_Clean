@@ -17,7 +17,6 @@ struct PlayerView: View {
     
     @State private var selectedCardIDs: Set<String> = []
     @State private var scoreChange: Int? = nil
-    @State private var isBlinking = false
 
     private var shouldShowTrickDisplay: Bool {
         gameManager.gameState.currentPhase != .waitingToStart &&
@@ -59,19 +58,6 @@ struct PlayerView: View {
                     }
                 }
             )
-            .onChange(of: gameManager.amHonked) { honked in
-                if honked && player.tablePosition == .local {
-                    // Instant highlight
-                    isBlinking = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                        // Animate the fade-out only
-                        withAnimation(.easeOut(duration: 0.3)) {
-                            isBlinking = false
-                        }
-                        gameManager.amHonked = false
-                    }
-                }
-            }
         }
     }
     
@@ -99,12 +85,6 @@ struct PlayerView: View {
                 }
             }
             .frame(width: dynamicSize.localPlayerInfoWidth, height: dynamicSize.localPlayerInfoHeight)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.yellow.opacity(0.3))
-                    .blendMode(.overlay)
-                    .opacity(isBlinking ? 1 : 0)
-            )
             Spacer()
             ZStack {
                 PlayerHand(dynamicSize: dynamicSize)
@@ -645,6 +625,10 @@ struct PlayerImageView: View {
                 }
             }
             .grayscale(isDisconnected ? 1 : 0)
+            .modifier(HonkPortraitModifier(
+                trigger: player.tablePosition == .local ? gameManager.honkEventID : nil,
+                avatarSize: dynamicSize.playerImageWidth
+            ))
             
             // Player Username
             Text(player.username)

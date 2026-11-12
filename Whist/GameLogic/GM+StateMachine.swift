@@ -439,8 +439,10 @@ extension GameManager {
                         logger.log("Waiting for second player to give me his card")
                     } else {
                         showOptions = true
-                        setPlayerState(to: .bidding)
-                        logger.log("local player must bet > 3")
+                        // A submitted bid can still be edited, but it no longer
+                        // holds up the game or needs a slowpoke timer.
+                        let needsToBid = localPlayer.announcedTricks.count < gameState.round
+                        setPlayerState(to: needsToBid ? .bidding : .waiting)
                         #if DEBUG
                         scheduleDebugAutoPlayForCurrentState()
                         #endif

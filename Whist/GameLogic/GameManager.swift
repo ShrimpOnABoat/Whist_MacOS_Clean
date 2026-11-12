@@ -162,7 +162,8 @@ class GameManager: ObservableObject {
     #endif
     var amSlowPoke: Bool = false
     @Published var isSlowPoke: [PlayerId: Bool] = [:]
-    @Published var amHonked: Bool = false
+    // Every honk gets a new identity so overlapping honks restart the effect.
+    @Published private(set) var honkEventID: UUID?
     
     /// Dependency‐injecting initializer
     init(connectionManager: P2PConnectionManager,
@@ -819,8 +820,12 @@ class GameManager: ObservableObject {
 
     func updatePlayerWithState(from playerId: PlayerId, with state: PlayerState) {
         let player = gameState.getPlayer(by: playerId)
+        // Presence and P2P can deliver the same state independently. Only a
+        // transition ends the decision that made this player a slowpoke.
+        if player.state != state {
+            isSlowPoke[playerId] = false
+        }
         player.state = state
-        isSlowPoke[playerId] = false
         logger.log("\(playerId) updated their state to \(state).")
     }
     
@@ -835,7 +840,7 @@ class GameManager: ObservableObject {
     
     func honk() {
         if amSlowPoke {
-            amHonked = true
+            honkEventID = UUID()
         }
         playSound(named: "pouet")
     }
@@ -1247,7 +1252,7 @@ class GameManager: ObservableObject {
         self.slowpokeTimer = nil
         self.amSlowPoke = false
         self.isSlowPoke = [:]
-        self.amHonked = false
+        self.honkEventID = nil
         self.autoPilot = false
         self.autoPlayInProgress = false
         #if DEBUG
