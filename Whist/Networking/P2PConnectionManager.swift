@@ -25,6 +25,7 @@ class P2PConnectionManager: NSObject {
     #endif
     
     private var peerConnections: [PlayerId: RTCPeerConnection] = [:]
+    var onTableCallMessage: (@MainActor (PlayerId, Data) -> Void)?
     var onMessageReceived: ((PlayerId, String) -> Void)?
     var onConnectionEstablished: ((PlayerId) -> Void)?
     var onIceCandidateGenerated: ((PlayerId, RTCIceCandidate) -> Void)?
@@ -547,17 +548,29 @@ extension P2PConnectionManager: RTCDataChannelDelegate {
     }
     
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        if !buffer.isBinary, let message = String(data: buffer.data, encoding: .utf8),
-           let peerId = stateQueue.sync(execute: { incomingDataChannelsMap[dataChannel] }) {
+        guard let peerId = stateQueue.sync(execute: { incomingDataChannelsMap[dataChannel] }) else { return }
+        if buffer.isBinary {
+            let data = buffer.data
+            guard data.count <= 64 * 1024 else { return }
+            // Keep signaling in the same order as the ordered data channel.
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.stateQueue.sync(execute: { self.incomingDataChannelsMap[dataChannel] }) == peerId
+                else { return }
+                self.onTableCallMessage?(peerId, data)
+            }
+        } else if let message = String(data: buffer.data, encoding: .utf8) {
             logger.logRTC("Received message from \(peerId): \(message)")
             onMessageReceived?(peerId, message)
-        } else if buffer.isBinary {
-            logger.log("Received binary data of size: \(buffer.data.count) bytes")
-        } else {
-            logger.log("Received data could not be decoded as UTF-8 text")
         }
     }
-    
+
+    func sendTableCallMessage(_ data: Data, to peer: PlayerId) -> Bool {
+        guard let channel = stateQueue.sync(execute: { outgoingDataChannels[peer] }),
+              channel.readyState == .open else { return false }
+        return channel.sendData(RTCDataBuffer(data: data, isBinary: true))
+    }
+
     func closeConnection(for peerId: PlayerId) {
         let resources = stateQueue.sync { () -> (RTCPeerConnection?, RTCDataChannel?, [RTCDataChannel]) in
             let pc = peerConnections.removeValue(forKey: peerId)

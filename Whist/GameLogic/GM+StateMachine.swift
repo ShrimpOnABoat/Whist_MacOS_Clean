@@ -214,6 +214,9 @@ extension GameManager {
     // MARK: handleStateTransition
     
     private func handleStateTransition() {
+        if gameState.currentPhase == .setPlayOrder {
+            promoteReadyBufferedOrderedActionsToPending()
+        }
         let phasesThatMustRunLocalSetup: Set<GamePhase> = [.newGame, .setupNewRound]
         if !phasesThatMustRunLocalSetup.contains(gameState.currentPhase),
            processPendingActionsForCurrentPhase() { return }
@@ -227,9 +230,8 @@ extension GameManager {
         case .resumeSavedGame:
             Task {
                 let isSavedGame = await restoreGameFromActions()
-                canCatchUp = true
-                scheduleCatchUp(reason: "Restore completed")
                 if !isSavedGame {
+                    canCatchUp = true
                     transition(to: .setPlayOrder)
                 }
             }
@@ -250,7 +252,7 @@ extension GameManager {
             }
             
         case .waitingToStart:
-            canCatchUp = true
+            if !isRestoring { canCatchUp = true }
             setPlayerState(to: .startNewGame)
             Task {
                 await self.refreshLatestGameInsights()
@@ -315,7 +317,7 @@ extension GameManager {
             isAwaitingActionCompletionDuringRestore = true
             setPlayerState(to: .idle)
             hoveredSuit = nil
-            let isDealer = isRestoring ? false : (localPlayer.id == gameState.dealer)
+            let needsToSendDeck = !isRestoring && !isDeckReceived && localPlayer.id == gameState.dealer
             
             // 1) Define a function/closure that contains everything you do *after* dealCards finishes.
             func afterDealing() {
@@ -346,7 +348,7 @@ extension GameManager {
             
             // 2) Now branch out whether we do gatherCards + shuffle or not:
             waitForAnimationsToFinish {
-                if isDealer && !self.isRestoring {
+                if needsToSendDeck {
                         self.gatherCards {
                             self.shuffleCards() {
 //                            self.saveGameState(self.gameState)
@@ -624,14 +626,14 @@ extension GameManager {
             
         case .waitingForDeck:
             // If restore just finished and I am the dealer, I must kick the dealing flow.
-            if let me = gameState.localPlayer?.id, me == gameState.dealer, !isRestoring {
+            if isDeckReceived {
+                transition(to: .dealingCards)
+            } else if let me = gameState.localPlayer?.id, me == gameState.dealer, !isRestoring {
                 if isDeckReady {
                     transition(to: .dealingCards)
                 } else {
                     transition(to: .renderingDeck)
                 }
-            } else if isDeckReceived {
-                transition(to: .dealingCards)
             } else {
                 logger.log("Still waiting for the deck...")
             }
@@ -921,7 +923,7 @@ extension GameManager {
     }
     
     func processPendingActionsForCurrentPhase(checkState: Bool = true) -> Bool {
-        guard pendingActions.isEmpty == false else { return false }
+        guard !isRestoring, !pendingActions.isEmpty else { return false }
         
         logger.log("Pending actions count: \(pendingActions.count)")
         logger.log("checkState: \(checkState)")

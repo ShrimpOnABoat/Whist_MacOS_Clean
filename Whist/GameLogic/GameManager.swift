@@ -100,6 +100,7 @@ class GameManager: ObservableObject {
         }
     }
     @Published var restorationProgress: Double = 0.0
+    private var restoreGeneration = UUID()
     
     let preferences: Preferences
     let soundManager = SoundManager()
@@ -132,7 +133,9 @@ class GameManager: ObservableObject {
     @Published var hasDeferredStartNewGame: Bool = false
     var deferredStartNewGameSequence: Int?
     var deferredStartNewGamePayload: GameAction.StartNewGamePayload?
+    var isRequestingNewGame = false
     var currentGameSessionId: String?
+    private(set) var currentGameStartSequence: Int?
     @Published var latestGameInsightFacts: [GameInsightFact] = []
     @Published var latestGameAllInsightFacts: [GameInsightFact] = []
     @Published var showPostGameResultScreen: Bool = false
@@ -227,35 +230,31 @@ class GameManager: ObservableObject {
         gameState.dealer = gameState.playOrder.first
         logger.log("Dealer is \(String(describing: gameState.dealer))")
 
-        Task.detached { [self] in
-            if let loser = await GameManager.SM.findLoser() {
-                await MainActor.run {
-                    let loserPlayer = self.gameState.getPlayer(by: loser.playerId)
-                    loserPlayer.monthlyLosses = loser.losingMonths
-                    logger.log("Updated \(loser.playerId)'s monthlyLosses to \(loser.losingMonths)")
-                }
+        let stateBeingSetUp = gameState
+        Task {
+            let loser = await Self.SM.findLoser()
+            guard gameState === stateBeingSetUp else { return }
+            if let loser {
+                let loserPlayer = gameState.getPlayer(by: loser.playerId)
+                loserPlayer.monthlyLosses = loser.losingMonths
+                logger.log("Updated \(loser.playerId)'s monthlyLosses to \(loser.losingMonths)")
             } else {
-                await MainActor.run {
-                    logger.log("No loser identified or loser had 0 losing months.")
-                }
+                logger.log("No loser identified or loser had 0 losing months.")
             }
 
-            await MainActor.run {
-                self.gameState.updatePlayerReferences()
-
-                if let localPlayer = self.gameState.localPlayer,
-                   let leftPlayer = self.gameState.leftPlayer,
-                   let rightPlayer = self.gameState.rightPlayer {
-                    logger.log("Main Player: \(localPlayer.username), Left Player: \(leftPlayer.username), Right Player: \(rightPlayer.username)")
-                } else {
-                    logger.fatalErrorAndLog("Players could not be assigned correctly.")
-                }
-
-                self.isGameSetup = true
-                self.initializeCards()
-                self.objectWillChange.send()
-                completion()
+            gameState.updatePlayerReferences()
+            if let localPlayer = gameState.localPlayer,
+               let leftPlayer = gameState.leftPlayer,
+               let rightPlayer = gameState.rightPlayer {
+                logger.log("Main Player: \(localPlayer.username), Left Player: \(leftPlayer.username), Right Player: \(rightPlayer.username)")
+            } else {
+                logger.fatalErrorAndLog("Players could not be assigned correctly.")
             }
+
+            isGameSetup = true
+            initializeCards()
+            objectWillChange.send()
+            completion()
         }
     }
     
@@ -267,9 +266,11 @@ class GameManager: ObservableObject {
     
     // MARK: startNewGame
     func startNewGameAction() {
+        guard gameState.currentPhase == .waitingToStart, !isRestoring else { return }
         if hasDeferredStartNewGame {
             logger.log("Consuming deferred startNewGame action and starting when local player is ready.")
             applyStartNewGamePayloadIfPresent(deferredStartNewGamePayload)
+            currentGameStartSequence = deferredStartNewGameSequence
             deferredStartNewGamePayload = nil
             startNewGame()
             return
@@ -278,7 +279,7 @@ class GameManager: ObservableObject {
     }
     
     func handleStartNewGameAction(from playerId: PlayerId, sequence: Int, payload: GameAction.StartNewGamePayload?) {
-        if !isFirstGame && gameState.currentPhase == .waitingToStart {
+        if !isRestoring && !isRequestingNewGame && !isFirstGame && gameState.currentPhase == .waitingToStart {
             if playerId != gameState.localPlayer?.id {
                 hasDeferredStartNewGame = true
                 deferredStartNewGameSequence = sequence
@@ -289,11 +290,13 @@ class GameManager: ObservableObject {
         }
         
         applyStartNewGamePayloadIfPresent(payload)
+        currentGameStartSequence = sequence
         startNewGame()
     }
 
     func applyStartNewGamePayloadIfPresent(_ payload: GameAction.StartNewGamePayload?) {
         guard let payload else {
+            currentGameSessionId = nil
             logger.log("startNewGame has no session payload; using current playOrder/dealer for backward compatibility.")
             return
         }
@@ -608,13 +611,17 @@ class GameManager: ObservableObject {
         return gameState.players.allSatisfy { $0.scores.last == firstScore }
     }
     
-    func updateGameStateWithBet(from playerId: PlayerId, with bet: Int) {
+    func updateGameStateWithBet(from playerId: PlayerId, with bet: Int, sequence: Int? = nil) {
+        guard gameState.round > 0, (-1...max(gameState.round - 2, 1)).contains(bet) else {
+            logger.log("Ignoring illegal bet \(bet) from \(playerId) at round \(gameState.round), action seq \(sequence ?? 0).")
+            return
+        }
         let player = gameState.getPlayer(by: playerId)
         let isFirstBetForRound = player.announcedTricks.count < gameState.round
 
         if bet == -1 {
             // Player cancelled his bet
-            if player.announcedTricks.count == gameState.round {
+            if player.announcedTricks.count == gameState.round, player.madeTricks.count == gameState.round {
                 player.announcedTricks.removeLast()
                 player.madeTricks.removeLast()
                 logger.log("Player \(playerId) cancelled their bet.")
@@ -625,11 +632,6 @@ class GameManager: ObservableObject {
             return
         }
         
-        // Check if bet legal
-        if !(bet > -1 && bet <= max(gameState.round - 2, 1)) {
-            logger.fatalErrorAndLog("Received an illegal bet from \(playerId) with \(bet) at round \(gameState.round).")
-        }
-
         // Set the player's bet
         if player.announcedTricks.count < gameState.round {
             player.announcedTricks.append(bet)
@@ -926,6 +928,8 @@ class GameManager: ObservableObject {
             let totoScore = totoPlayer.scores.last ?? 0
 
             let scoreID = scoreIDForCurrentGame()
+            let gameStartSequence = currentGameStartSequence
+            let sessionID = currentGameSessionId
             
             // Create a new GameScore instance with current date, scores, and positions.
             let newScore = GameScore(
@@ -944,8 +948,10 @@ class GameManager: ObservableObject {
             
             // Save the updated scores array.
             Task {
+                var scoreSaved = false
                 do {
                     try await ScoresManager.shared.saveScore(newScore)
+                    scoreSaved = true
                     // Log success on the main thread if necessary, though logger should handle it
                     await MainActor.run { // Ensure logging happens on main thread if it interacts with UI state implicitly
                          logger.log("Score saved successfully for game ending \(newScore.date)")
@@ -966,6 +972,14 @@ class GameManager: ObservableObject {
                 } catch {
                     await MainActor.run {
                         logger.log("Failed to save insights summary: \(error.localizedDescription)")
+                    }
+                }
+
+                if scoreSaved, let gameStartSequence, let sessionID {
+                    do {
+                        try await persistence.pruneGameActions(before: gameStartSequence, retainingSession: sessionID)
+                    } catch {
+                        logger.log("Couldn't prune actions from earlier games: \(error.localizedDescription)")
                     }
                 }
             }
@@ -1035,174 +1049,93 @@ class GameManager: ObservableObject {
     
     // MARK: Restore saved actions
     
-    /// Logs additional payload details for selected action types
-    private func actionPayloadString(_ action: GameAction) -> String {
-        switch action.type {
-        case .playCard:
-            guard let card = try? JSONDecoder().decode(Card.self, from: action.payload) else {
-                return "nil"
-            }
-            return "\(card)"
-        case .choseBet:
-            if let bet = try? JSONDecoder().decode(Int.self, from: action.payload) {
-                return "\(bet)"
-            } else {
-                return "nil"
-            }
-        case .choseTrump:
-            if let trumpCard = try? JSONDecoder().decode(Card.self, from: action.payload) {
-                return "\(trumpCard)"
-            } else {
-                return "nil"
-            }
-        case .discard:
-            if let discardedCards = try? JSONDecoder().decode([Card].self, from: action.payload) {
-                let list = discardedCards.map { "\($0)" }.joined(separator: ", ")
-                return "[\(list)]"
-            } else {
-                return "[]"
-            }
-        case .startNewGame:
-            if let payload = try? JSONDecoder().decode(GameAction.StartNewGamePayload.self, from: action.payload) {
-                return "(sessionId: \(payload.sessionId), playOrder: \(payload.playOrder.map { $0.rawValue }), dealer: \(payload.dealer.rawValue))"
-            } else {
-                return "(legacy empty payload)"
-            }
-        default:
-            return ""
-        }
-    }
-
-    /// Restores the game state by loading and replaying all saved GameAction events.
+    /// Rebuild the latest saved game with the same round and phase checks used for live moves.
     func restoreGameFromActions() async -> Bool {
-        var round = 0
-        logger.log("Restoring game from saved actions...")
-        // Load saved actions
-        guard let actions = await persistence.loadGameActions(),
-              actions.contains(where: { $0.type == .startNewGame }) else {
-            logger.log("No fresh game actions (startNewGame) found. Starting new game...")
-            return false
-        }
-        // Sort all actions by sequence (ascending)
-        let sortedActions = actions.sorted { $0.sequence < $1.sequence }
-        guard let latestStartNewGame = sortedActions.last(where: { $0.type == .startNewGame }) else {
-            logger.log("No startNewGame action available after sorting. Starting new game...")
-            return false
-        }
-        let latestStartSequence = latestStartNewGame.sequence
-        
-        // Build a session-scoped replay:
-        // - Keep the latest playOrder/dealer at or before the retained startNewGame
-        // - Replay only actions strictly after that startNewGame
-        // This avoids mixing old finished games into the active one during restore.
-        let latestPlayOrder = sortedActions.last { $0.type == .playOrder && $0.sequence <= latestStartSequence }
-            ?? sortedActions.last { $0.type == .playOrder }
-        let latestDealer = sortedActions.last { $0.type == .dealer && $0.sequence <= latestStartSequence }
-            ?? sortedActions.last { $0.type == .dealer }
-        
-        // Priority actions to run first (order between them doesn't matter)
-        var priorityActions: [GameAction] = []
-        if let po = latestPlayOrder { priorityActions.append(po) }
-        if let dl = latestDealer { priorityActions.append(dl) }
-        priorityActions.append(latestStartNewGame)
-        
-        // Remaining actions only come from the retained session tail.
-        let remaining = sortedActions.filter {
-            $0.sequence > latestStartSequence &&
-            $0.type != .dealer &&
-            $0.type != .playOrder &&
-            $0.type != .startNewGame
-        }
-        
-        // From the remaining actions, remove all sendState except the latest per player
-        var latestSendStateByPlayer: [PlayerId: GameAction] = [:]
-        for action in remaining where action.type == .sendState {
-            latestSendStateByPlayer[action.playerId] = action
-        }
-        let tailActions: [GameAction] = remaining.filter { action in
-            action.type != .sendState || latestSendStateByPlayer[action.playerId]?.sequence == action.sequence
-        }
-
-        // Final ordered list: priority actions first, then the rest in sequence order
-        let filteredActions: [GameAction] = priorityActions + tailActions
-
-        // Diagnostics: if multiple startNewGame exist, log and indicate which one kept
-        let startNewGameCount = sortedActions.filter { $0.type == .startNewGame }.count
-        if startNewGameCount > 1 {
-            logger.log("Multiple startNewGame actions found (\(startNewGameCount)). Keeping only the latest at seq \(latestStartNewGame.sequence) from \(latestStartNewGame.playerId).")
-        }
-        logger.log("Restore session anchor: startNewGame seq \(latestStartSequence). Replaying only actions after this sequence.")
-
-        // For logging (round counting is only for sendDeck in the tail and remains accurate)
-        var actionsProcessed: Int = 0
-        let totalActions = filteredActions.count
-        for action in filteredActions {
-            if action.type == .sendDeck {
-                round += 1
-                if round < 4 {
-                    logger.log("[\(String(format: "%04d", action.sequence))] \(action.playerId.rawValue) - \(action.type) - ROUND \(round)/3")
-                } else {
-                    logger.log("[\(String(format: "%04d", action.sequence))] \(action.playerId.rawValue) - \(action.type) - ROUND \(round-2)")
-                }
-            } else {
-                logger.log("[\(String(format: "%04d", action.sequence))] \(action.playerId.rawValue) - \(action.type)(\(actionPayloadString(action)))")
-            }
-        }
-        logger.log("Filtered to \(filteredActions.count) actions after prioritizing playOrder/dealer/startNewGame and pruning redundant sendState actions.")
-
-        // Replay each action through your existing handler
+        guard !isRestoring else { return true }
+        let generation = restoreGeneration
         isRestoring = true
-        logger.debug("😀😀😀 isRestoring is true!!!")
-        gameState.currentPhase = .setPlayOrder
-        for action in filteredActions {
-            while isAwaitingActionCompletionDuringRestore { // ensure sequential apply during restore
-                try? await Task.sleep(nanoseconds: 50_000_000) // 50 ms
-            }
-            handleActionImmediately(action)
-            // The last saved action can start a deal, trick collection, or scoring.
-            // Finish that work before accepting live moves or leaving restore mode.
-            while isAwaitingActionCompletionDuringRestore {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            actionsProcessed += 1
-            restorationProgress = Double(actionsProcessed) / Double(totalActions)
+        restorationProgress = 0
+        defer {
+            if generation == restoreGeneration { isRestoring = false }
         }
-        restorationProgress = 1.0
-        // hack
+
+        let actions: [GameAction]
+        var retryDelay = 1.0
+        while true {
+            do {
+                actions = try await persistence.loadActionsForRestore()
+                break
+            } catch {
+                guard generation == restoreGeneration, !Task.isCancelled else { return true }
+                logger.log("Couldn't load the saved game: \(error.localizedDescription). Retrying.")
+                do {
+                    try await Task.sleep(for: .seconds(retryDelay))
+                } catch { return true }
+                retryDelay = min(retryDelay * 2, 30)
+            }
+        }
+        guard generation == restoreGeneration, !Task.isCancelled else { return true }
+        let sorted = actions.sorted { $0.sequence < $1.sequence }
+        guard let start = sorted.last(where: { $0.type == .startNewGame }) else { return false }
+        let payload = try? JSONDecoder().decode(GameAction.StartNewGamePayload.self, from: start.payload)
+        let legacyOrder = sorted.last { $0.type == .playOrder && $0.sequence < start.sequence }
+        let legacyDealer = sorted.last { $0.type == .dealer && $0.sequence < start.sequence }
+        if let payload {
+            gameState.playOrder = payload.playOrder
+        } else if let legacyOrder {
+            processAction(legacyOrder)
+        }
+        guard Set(gameState.playOrder) == Set(PlayerId.allCases),
+              gameState.playOrder.count == PlayerId.allCases.count else {
+            logger.log("Saved game start seq \(start.sequence) is missing a valid play order.")
+            return false
+        }
+
+        transition(to: .setupGame)
+        guard await waitForRestoreAction(generation: generation) else { return true }
+        if payload == nil, let legacyDealer { processAction(legacyDealer) }
+        processAction(start)
+
+        let moves = sorted.filter { $0.sequence > start.sequence && $0.type.isDurableOrdered }
+        logger.log("Restoring game at start seq \(start.sequence) with \(moves.count) saved moves.")
+        for (index, action) in moves.enumerated() {
+            guard await waitForRestoreAction(generation: generation) else { return true }
+            if action.sequence <= lastAppliedSequence { continue }
+            if shouldIgnoreOrderedAction(action) {
+                lastAppliedSequence = action.sequence
+            } else if shouldDeferOrderedAction(action) {
+                // Preserve the cursor so normal catch-up can retry from this action.
+                logger.log("Replay paused at \(action.type) seq \(action.sequence), target round \(action.context?.round ?? 0), local round \(gameState.round), phase \(gameState.currentPhase).")
+                break
+            } else {
+                processAction(action)
+                checkAndAdvanceStateIfNeeded()
+            }
+            restorationProgress = Double(index + 1) / Double(moves.count)
+        }
+        guard await waitForRestoreAction(generation: generation) else { return true }
         if gameState.currentPhase == .playingTricks {
-            for card in gameState.table {
-                card.isFaceDown = false
-            }
+            for card in gameState.table { card.isFaceDown = false }
         }
+        buffered = buffered.filter { $0.key > lastAppliedSequence }
         isRestoring = false
         sendStateToPlayers()
-        logger.debug("😀😀😀 isRestoring is false.")
-
-        self.objectWillChange.send()
+        drainBufferedOrderedActions()
         checkAndAdvanceStateIfNeeded()
-
         canCatchUp = true
-        logger.log("Game successfully restored via saved actions.")
+        scheduleCatchUp(reason: "Saved game replay finished", force: true)
         return true
     }
-    
-    private func handleActionImmediately(_ action: GameAction) {
-        logger.log("🏓 Handling (immediate) action \(action.type) from \(action.playerId)")
-        if action.type.isDurableOrdered && shouldIgnoreOrderedAction(action) {
-            lastAppliedSequence = max(lastAppliedSequence, action.sequence)
-            return
+
+    private func waitForRestoreAction(generation: UUID) async -> Bool {
+        while generation == restoreGeneration, isAwaitingActionCompletionDuringRestore {
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+            } catch { return false }
         }
-        if self.isRestoring || self.isActionValidInCurrentPhase(action.type) {
-            self.processAction(action)
-            if action.type != .sendState {
-                self.checkAndAdvanceStateIfNeeded()
-            }
-        } else {
-            self.pendingActions.append(action)
-            logger.log("Stored action \(action.type) from \(action.playerId) for later because currentPhase = \(self.gameState.currentPhase)")
-        }
+        return generation == restoreGeneration && !Task.isCancelled
     }
-    
+
     func resetStateAndRestoreGame(preferFreshLobbyOnEmptyRestore: Bool = false) {
         logger.log("⚠️ Resetting game state and restoring from actions (P2P connections preserved).")
         
@@ -1215,6 +1148,7 @@ class GameManager: ObservableObject {
         // 2) Reinitialize game state (but not connection/signaling managers)
         self.gameState = GameState()
         self.pendingActions.removeAll()
+        self.localActionCompletions.removeAll()
         self.activeAnimations = 0
         self.onBatchAnimationsCompleted.removeAll()
         self.animationQueue.removeAll()
@@ -1229,6 +1163,7 @@ class GameManager: ObservableObject {
         self.catchUpWorkItem?.cancel()
         self.catchUpWorkItem = nil
         self.canCatchUp = false
+        self.restoreGeneration = UUID()
         self.isRestoring = false
         self.restorationProgress = 0.0
         self.isAwaitingActionCompletionDuringRestore = false
@@ -1243,7 +1178,9 @@ class GameManager: ObservableObject {
         self.hasDeferredStartNewGame = false
         self.deferredStartNewGameSequence = nil
         self.deferredStartNewGamePayload = nil
+        self.isRequestingNewGame = false
         self.currentGameSessionId = nil
+        self.currentGameStartSequence = nil
         self.dealerPosition = .zero
         self.playersScoresUpdated = false
         self.isFirstGame = true
@@ -1275,6 +1212,7 @@ class GameManager: ObservableObject {
         self.trumpChoiceConcentrationRecords = []
         self.trackedDifficultyRounds = []
         self.isGameSetup = false
+        self.isFinalizingGameOver = false
 
         // Bootstrap: Identify local player immediately so updatePlayerReferences works.
         if let localId = PlayerId(rawValue: preferences.playerId),

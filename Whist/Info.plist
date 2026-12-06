@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Whist utilise la caméra pour afficher votre portrait vidéo pendant l’appel de la table.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Whist utilise le microphone pour que les autres joueurs puissent vous entendre pendant l’appel de la table.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSUbiquitousContainers</key>

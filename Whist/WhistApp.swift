@@ -14,6 +14,7 @@ import AppKit
 struct WhistApp: App {
     @StateObject var preferences: Preferences
     @StateObject var gameManager: GameManager
+    @StateObject private var call = TableCall()
     
     // ADD: AppDelegate needed for GameKit listener on macOS
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -29,16 +30,10 @@ struct WhistApp: App {
         #endif
         FirebaseApp.configure()
         let settings = FirestoreSettings()
-        #if DEBUG
+        // Game recovery uses Firestore's server log. Avoid opening a local LevelDB
+        // cache at launch, which can abort if another copy holds its lock.
         settings.cacheSettings = MemoryCacheSettings()
-        #else
-        settings.cacheSettings = PersistentCacheSettings() // Use disk-backed cache
-        #endif
         Firestore.firestore().settings = settings
-        #if DEBUG // So that I can assign a player for each app
-        UserDefaults.standard.removeObject(forKey: "playerId")
-        #endif
-        
         // Initialize preferences
         let prefs = Preferences()
         
@@ -58,53 +53,23 @@ struct WhistApp: App {
     
     var body: some Scene {
         WindowGroup {
-            Group {
-                if preferences.playerId.isEmpty {
-                    IdentityPromptView(playerId: $preferences.playerId)
-                        .onAppear {
-                            if let window = NSApplication.shared.windows.first {
-#if DEBUG
-                                let windowPositions: [CGPoint] = [
-                                    CGPoint(x: 100, y: 700),
-                                    CGPoint(x: 500, y: 700),
-                                    CGPoint(x: 900, y: 700),
-                                    CGPoint(x: 100, y: 100),
-                                    CGPoint(x: 500, y: 100),
-                                    CGPoint(x: 900, y: 100)
-                                ]
-                                let randomPosition = windowPositions.randomElement() ?? CGPoint(x: 100, y: 700)
-                                window.setFrame(
-                                    NSRect(x: randomPosition.x,
-                                           y: randomPosition.y,
-                                           width: 800,
-                                           height: 600),
-                                    display: true
-                                )
-#endif
-                                window.contentAspectRatio = NSSize(width: 4, height: 3)
-                                window.minSize = NSSize(width: 800, height: 600)
-                            }
+            ContentView()
+                .onAppear {
+                    if let window = NSApplication.shared.windows.first {
+                        #if DEBUG
+                        let positions = [CGPoint(x: 100, y: 700), CGPoint(x: 500, y: 700),
+                                         CGPoint(x: 900, y: 700), CGPoint(x: 100, y: 100),
+                                         CGPoint(x: 500, y: 100), CGPoint(x: 900, y: 100)]
+                        if let position = positions.randomElement() {
+                            window.setFrame(CGRect(origin: position, size: NSSize(width: 800, height: 600)),
+                                            display: true)
                         }
-                } else {
-                    ContentView()
-                        .onAppear {
-                            if let window = NSApplication.shared.windows.first {
-                                #if DEBUG
-                                window.setFrame(
-                                            NSRect(x: window.frame.origin.x,
-                                                   y: window.frame.origin.y,
-                                                   width: 800,
-                                                   height: 600),
-                                            display: true
-                                        )
-                                #endif
-                                window.contentAspectRatio = NSSize(width: 4, height: 3)
-                                window.minSize = NSSize(width: 800, height: 600)
-                            }
-                            logger.setLocalPlayer(with: preferences.playerId)
-                        }
+                        #endif
+                        window.contentAspectRatio = NSSize(width: 4, height: 3)
+                        window.minSize = NSSize(width: 800, height: 600)
+                    }
                 }
-            }
+                .environmentObject(call)
             .environmentObject(preferences)
             .environmentObject(gameManager)
         }
@@ -451,27 +416,6 @@ struct PreferencesView: View {
             "Rouge Écarlate"
         ]
         return names.indices.contains(index) ? names[index] : "Couleur Inconnue"
-    }
-}
-
-struct IdentityPromptView: View {
-    @Binding var playerId: String
-    let identities = ["dd", "gg", "toto"]
-    
-    var body: some View {
-        VStack(spacing: 20) {
-            Text("Choisissez votre identité")
-                .font(.headline)
-            Picker("Identité", selection: $playerId) {
-                ForEach(identities, id: \.self) { id in
-                    Text(id).tag(id)
-                }
-            }
-            .pickerStyle(SegmentedPickerStyle())
-            .padding()
-        }
-        .frame(width: 300, height: 150)
-        .padding()
     }
 }
 

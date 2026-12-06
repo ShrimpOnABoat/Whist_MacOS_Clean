@@ -39,11 +39,25 @@ class FirebaseService: GameActionStore {
                 }
                 let counter = try transaction.getDocument(counterRef)
                 let sequence = (counter.data()?["next"] as? NSNumber)?.intValue ?? 1
+                if draft.type == .startNewGame,
+                   let previousStart = (counter.data()?["latestStartSequence"] as? NSNumber)?.intValue,
+                   previousStart > draft.sequence, previousStart < sequence,
+                   let previousStartID = counter.data()?["latestStartDocumentID"] as? String {
+                    let winner = try transaction.getDocument(actionRef.parent.document(previousStartID))
+                    if winner.exists {
+                        return try JSONEncoder().encode(winner.data(as: GameAction.self))
+                    }
+                }
                 let action = GameAction(playerId: draft.playerId, type: draft.type,
                                         payload: draft.payload, timestamp: draft.timestamp,
                                         sequence: sequence, context: draft.context)
                 try transaction.setData(from: action, forDocument: actionRef)
-                transaction.setData(["next": sequence + 1], forDocument: counterRef, merge: true)
+                var counterUpdate: [String: Any] = ["next": sequence + 1]
+                if draft.type == .startNewGame {
+                    counterUpdate["latestStartSequence"] = sequence
+                    counterUpdate["latestStartDocumentID"] = documentID
+                }
+                transaction.setData(counterUpdate, forDocument: counterRef, merge: true)
                 return try JSONEncoder().encode(action)
             } catch {
                 errorPointer?.pointee = error as NSError
@@ -87,6 +101,22 @@ class FirebaseService: GameActionStore {
     }
     
     // MARK: - Game Actions
+
+    /// Find game boundaries without downloading every move in the collection.
+    func loadActionsForRestore() async throws -> [GameAction] {
+        let starts = try await db.collection(gameActionsCollection)
+            .whereField("type", isEqualTo: GameAction.ActionType.startNewGame.rawValue)
+            .getDocuments(source: .server)
+        guard let latestStart = starts.documents.compactMap({ try? $0.data(as: GameAction.self) })
+            .max(by: { $0.sequence < $1.sequence }) else { return [] }
+
+        // Legacy start records need the order and dealer actions preceding them.
+        guard (try? JSONDecoder().decode(GameAction.StartNewGamePayload.self, from: latestStart.payload)) != nil else {
+            return try await loadGameAction(source: .server)
+        }
+        return try await loadGameActions(sequenceGreaterThanOrEqual: latestStart.sequence,
+                                         sequenceLessThanOrEqual: nil)
+    }
     
     func saveGameAction(_ action: GameAction) async throws {
         let data = try Firestore.Encoder().encode(action)
@@ -94,8 +124,8 @@ class FirebaseService: GameActionStore {
             .document("sequence-\(action.sequence)").setData(data)
     }
     
-    func loadGameAction() async throws -> [GameAction] {
-        let snapshot = try await db.collection(gameActionsCollection).getDocuments()
+    func loadGameAction(source: FirestoreSource = .default) async throws -> [GameAction] {
+        let snapshot = try await db.collection(gameActionsCollection).getDocuments(source: source)
         
         // Decode actions, but also capture their sequence (if any) and timestamp for sorting.
         struct DecodedAction {
@@ -166,19 +196,53 @@ class FirebaseService: GameActionStore {
     }
     
     func deleteAllGameActions() async throws {
-        let collectionRef = db.collection(gameActionsCollection)
+        try await deleteGameActions(matching: db.collection(gameActionsCollection))
+    }
+
+    /// Retain the completed game for peers recovering its last moves and for the result screen.
+    func pruneGameActions(before startSequence: Int, retainingSession sessionID: String) async throws {
+        let collection = db.collection(gameActionsCollection)
+        let starts = try await collection.whereField("sequence", isEqualTo: startSequence).getDocuments(source: .server)
+        guard let anchor = starts.documents.first(where: { document in
+            guard let action = try? document.data(as: GameAction.self), action.type == .startNewGame,
+                  let payload = try? JSONDecoder().decode(GameAction.StartNewGamePayload.self, from: action.payload) else {
+                return false
+            }
+            return payload.sessionId == sessionID
+        })?.reference else { return }
+
+        let query = collection.whereField("sequence", isLessThan: startSequence)
+        try await deleteGameActions(matching: query, retaining: anchor)
+    }
+
+    private func deleteGameActions(matching baseQuery: Query, retaining anchor: DocumentReference? = nil) async throws {
         var lastSnapshot: QuerySnapshot? = nil
         var totalDeleted = 0
         repeat {
-            var query: Query = collectionRef.limit(to: 400)
+            var query = baseQuery.limit(to: 400)
             if let last = lastSnapshot?.documents.last {
                 query = query.start(afterDocument: last)
             }
-            let snapshot = try await query.getDocuments()
+            let snapshot = try await query.getDocuments(source: .server)
             guard !snapshot.documents.isEmpty else { break }
-            let batch = db.batch()
-            snapshot.documents.forEach { batch.deleteDocument($0.reference) }
-            try await batch.commit()
+            if let anchor {
+                // A manual clear can reset numbering. Stop if that clear removed this game.
+                let deleted = try await db.runTransaction { transaction, errorPointer -> Any? in
+                    do {
+                        guard try transaction.getDocument(anchor).exists else { return false }
+                        snapshot.documents.forEach { transaction.deleteDocument($0.reference) }
+                        return true
+                    } catch {
+                        errorPointer?.pointee = error as NSError
+                        return nil
+                    }
+                }
+                guard deleted as? Bool == true else { break }
+            } else {
+                let batch = db.batch()
+                snapshot.documents.forEach { batch.deleteDocument($0.reference) }
+                try await batch.commit()
+            }
             totalDeleted += snapshot.documents.count
             lastSnapshot = snapshot
         } while lastSnapshot != nil
@@ -188,7 +252,9 @@ class FirebaseService: GameActionStore {
     func resetActionSequenceCounter() async throws {
         try await db.collection(countersCollection)
             .document(counterId)
-            .setData(["next": NSNumber(value: 1)], merge: true)
+            .setData(["next": NSNumber(value: 1),
+                      "latestStartSequence": FieldValue.delete(),
+                      "latestStartDocumentID": FieldValue.delete()], merge: true)
         logger.log("Successfully reset action sequence counter to 1.")
     }
     
@@ -196,9 +262,10 @@ class FirebaseService: GameActionStore {
     
     func saveGameScore(_ score: GameScore) async throws {
         let id = score.id.uuidString
-        try db.collection(scoresCollection)
+        let data = try Firestore.Encoder().encode(score)
+        try await db.collection(scoresCollection)
             .document(id)
-            .setData(from: score)
+            .setData(data)
     }
     
     func saveGameScores(_ scores: [GameScore]) async throws {

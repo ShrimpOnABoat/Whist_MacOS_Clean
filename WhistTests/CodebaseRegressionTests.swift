@@ -140,6 +140,68 @@ struct CodebaseRegressionTests {
         #expect(!manager.isAwaitingActionCompletionDuringRestore)
     }
 
+    @Test func restoringAnIllegalBetAllowsTheNextValidBet() async throws {
+        let manager = makeManager()
+        defer { manager.cancelSlowpokeTimer(); manager.canCatchUp = false }
+        manager.initializeCards()
+        let payload = GameAction.StartNewGamePayload(playOrder: [.dd, .gg, .toto], dealer: .dd,
+                                                      sessionId: UUID().uuidString)
+        manager.persistence = SavedActions([
+            GameAction(playerId: .dd, type: .startNewGame, payload: try JSONEncoder().encode(payload),
+                       timestamp: 1, sequence: 100, context: nil),
+            GameAction(playerId: .toto, type: .sendDeck, payload: try JSONEncoder().encode(manager.gameState.deck),
+                       timestamp: 2, sequence: 101, context: nil),
+            GameAction(playerId: .dd, type: .choseBet, payload: try JSONEncoder().encode(5),
+                       timestamp: 3, sequence: 102, context: nil),
+            GameAction(playerId: .dd, type: .choseBet, payload: try JSONEncoder().encode(1),
+                       timestamp: 4, sequence: 103, context: nil)
+        ])
+
+        #expect(await manager.restoreGameFromActions())
+        #expect(manager.gameState.getPlayer(by: .dd).announcedTricks == [1])
+        #expect(manager.lastAppliedSequence == 103)
+    }
+
+    @Test func restoreLeavesAFutureRoundBetForCatchUp() async throws {
+        let manager = makeManager()
+        defer { manager.cancelSlowpokeTimer(); manager.canCatchUp = false }
+        let payload = GameAction.StartNewGamePayload(playOrder: [.dd, .gg, .toto], dealer: .dd,
+                                                      sessionId: UUID().uuidString)
+        manager.persistence = SavedActions([
+            GameAction(playerId: .dd, type: .startNewGame, payload: try JSONEncoder().encode(payload),
+                       timestamp: 1, sequence: 1, context: nil),
+            GameAction(playerId: .dd, type: .choseBet, payload: try JSONEncoder().encode(4),
+                       timestamp: 2, sequence: 2,
+                       context: GameAction.Context(round: 6, trickIndex: nil, turnIndex: nil, phase: .bidding))
+        ])
+        manager.isDeckReady = false
+
+        #expect(await manager.restoreGameFromActions())
+        #expect(manager.gameState.round == 1)
+        #expect(manager.gameState.getPlayer(by: .dd).announcedTricks.isEmpty)
+        #expect(manager.nextMissingActionSequence == 2)
+    }
+
+    @Test func aSecondStartDuringTheCurrentGameDoesNotBlockMoves() throws {
+        let manager = makeManager()
+        defer { manager.cancelSlowpokeTimer() }
+        manager.gameState.currentPhase = .waitingToStart
+        let payload = GameAction.StartNewGamePayload(playOrder: [.dd, .gg, .toto], dealer: .dd,
+                                                      sessionId: UUID().uuidString)
+        let start = try JSONEncoder().encode(payload)
+        manager.receiveOrderedAction(GameAction(playerId: .dd, type: .startNewGame, payload: start,
+                                                timestamp: 1, sequence: 1, context: nil))
+        manager.receiveOrderedAction(GameAction(playerId: .gg, type: .startNewGame, payload: start,
+                                                timestamp: 2, sequence: 2, context: nil))
+        manager.receiveOrderedAction(GameAction(playerId: .toto, type: .dealer,
+                                                payload: try JSONEncoder().encode(PlayerId.gg),
+                                                timestamp: 3, sequence: 3, context: nil))
+
+        #expect(manager.currentGameStartSequence == 1)
+        #expect(manager.lastAppliedSequence == 3)
+        #expect(manager.pendingActions.isEmpty)
+    }
+
     @Test func discardingAStalePendingDecisionReleasesBufferedMoves() throws {
         let manager = makeManager()
         defer { manager.cancelSlowpokeTimer() }
@@ -209,6 +271,7 @@ struct CodebaseRegressionTests {
 
     private func makeManager() -> GameManager {
         let manager = GameManager(connectionManager: .shared, signalingManager: .shared, preferences: Preferences())
+        manager.isGameSetup = true
         manager.gameState.playOrder = [.dd, .gg, .toto]
         manager.gameState.getPlayer(by: .dd).tablePosition = .local
         manager.gameState.getPlayer(by: .gg).tablePosition = .left
@@ -220,5 +283,5 @@ struct CodebaseRegressionTests {
 private final class SavedActions: GamePersistence {
     let actions: [GameAction]
     init(_ actions: [GameAction]) { self.actions = actions; super.init() }
-    override func loadGameActions() async -> [GameAction]? { actions }
+    override func loadActionsForRestore() async throws -> [GameAction] { actions }
 }

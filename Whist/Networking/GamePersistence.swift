@@ -36,6 +36,14 @@ class GamePersistence {
         }
     }
 
+    func loadActionsForRestore() async throws -> [GameAction] {
+        try await firebaseService.loadActionsForRestore()
+    }
+
+    func pruneGameActions(before startSequence: Int, retainingSession sessionID: String) async throws {
+        try await firebaseService.pruneGameActions(before: startSequence, retainingSession: sessionID)
+    }
+
     /// Deletes all saved GameAction entries from Firestore.
     func clearGameActions() async {
         do {

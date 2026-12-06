@@ -32,8 +32,7 @@ struct GameView: View {
     @State private var playerID: String = ""
     @State private var showRoundHistory: Bool = false
     @State private var didMeasureDeck: Bool = false
-    @State private var background: AnyView = AnyView(EmptyView())
-    @State private var backgroundBaseColorIndex: Int = 0
+    let feltColorIndex: Int
     @State private var isHonkOnCooldown: Bool = false
     
     private var shouldShowPostGameOverlay: Bool {
@@ -41,33 +40,6 @@ struct GameView: View {
         gameManager.showPostGameResultScreen
     }
     
-    func refreshBackground() {
-        logger.log("Refreshing backgroung")
-        // Compute enabled indices off the main thread
-        let enabledIndices = self.preferences.enabledRandomColors.enumerated().compactMap { (index, isEnabled) in
-            isEnabled ? index : nil
-        }
-        // Pick a random index from enabled indices
-        let randomIndex = enabledIndices.randomElement() ?? 0
-        // Determine wear intensity
-        let wear: CGFloat = self.preferences.wearIntensity ? CGFloat.random(in: 0...1) : 0
-        // Determine motif presence
-        let motif: Bool = self.preferences.motif
-        // Create the background view
-        let newBackground = AnyView(FeltBackgroundView(
-            baseColorIndex: randomIndex,
-            radialShadingStrength: 0.58,
-            wearIntensity: wear,
-            motifVisibility: motif ? 0.13 : 0,
-            motifScale: 0.42,
-            showScratches: Bool.random()
-        ))
-        // Update UI on the main thread
-        self.backgroundBaseColorIndex = randomIndex
-        self.background = newBackground
-        logger.log("Finished executing background refresh")
-    }
-
     // Matches the action button feel used in PlayerView (hover lift + slight press scale)
     struct HoverMoveUpButtonStyle: ButtonStyle {
         let isActive: Bool
@@ -143,12 +115,10 @@ struct GameView: View {
                 let dynamicSize = DynamicSize(from: geometry)
                 if shouldShowPostGameOverlay {
                     ZStack {
-                        background
-
                         GameResultView(
                             gameState: gameManager.gameState,
                             showRoundHistory: $showRoundHistory,
-                            feltColorIndex: backgroundBaseColorIndex,
+                            feltColorIndex: feltColorIndex,
                             dynamicSize: dynamicSize
                         )
 
@@ -162,10 +132,6 @@ struct GameView: View {
                           let dealer = gameManager.gameState.dealer {
                     // Proceed with your ZStack and layout
                     ZStack {
-                        // Background
-                        background
-                        //                    GridOverlay(spacing: 50)
-                        
                         // Effects layer (always under the cards but above the background)
                         ZStack {
                             if gameManager.showImpactEffect {
@@ -495,15 +461,6 @@ struct GameView: View {
                     }
                 }
             )
-            // GeometryReader onAppear for background refresh
-            .onAppear() {
-                logger.log("onAppear: Refreshing background")
-                refreshBackground()
-            }
-            .onChange(of: preferences.selectedFeltIndex) { _ in
-                logger.log("Preferences changed: selectedFeltIndex updated, refreshing background")
-                refreshBackground()
-            }
             .onChange(of: gameManager.gameState.currentPhase) { phase in
                 if phase == .renderingDeck {
                     logger.log("Deck measurement debug: entering renderingDeck; resetting didMeasureDeck")

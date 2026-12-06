@@ -564,14 +564,6 @@ struct PlayerImageView: View {
         GameVisualStyle.playerAccent(for: player.id)
     }
 
-    private var avatarHighlight: Color {
-        GameVisualStyle.playerAccentHighlight(for: player.id)
-    }
-
-    private var avatarShadow: Color {
-        GameVisualStyle.playerAccentShadow(for: player.id)
-    }
-
     private var isActionRequired: Bool {
         player.state == .playing ||
         player.state == .bidding ||
@@ -591,34 +583,19 @@ struct PlayerImageView: View {
     
     var body: some View {
         VStack {
-            // Player Picture
-            Group {
-                if !isDisconnected {
-                    ZStack {
-                        avatarBackground
-
-                        (player.image ?? Image(systemName: "person.crop.circle"))
-                            .resizable()
-                            .scaledToFit()
-                    }
-                    .frame(width: dynamicSize.playerImageWidth, height: dynamicSize.playerImageHeight)
-                    .clipShape(Circle())
-                    .overlay(avatarInnerStroke(opacity: 0.9))
-                    .overlay(actionRing)
-                    .shadow(color: Color.black.opacity(0.28), radius: 11, x: 0, y: 6)
-                } else {
-                    ZStack {
-                        avatarBackground
-                        (player.image ?? Image(systemName: "person.crop.circle"))
-                            .resizable()
-                            .scaledToFit()
-                    }
-                    .frame(width: dynamicSize.playerImageWidth, height: dynamicSize.playerImageHeight)
-                    .clipShape(Circle())
-                    .overlay(avatarInnerStroke(opacity: 0.72))
-                    .shadow(color: Color.black.opacity(0.22), radius: 9, x: 0, y: 5)
-                }
+            CallPortrait(
+                player: player,
+                isLocal: player.tablePosition == .local,
+                offline: isDisconnected,
+                size: dynamicSize.playerImageWidth
+            )
+            .overlay {
+                Circle().strokeBorder(.white.opacity(isDisconnected ? 0.72 : 0.9), lineWidth: 2)
             }
+            .overlay {
+                if !isDisconnected { actionRing }
+            }
+            .shadow(color: .black.opacity(isDisconnected ? 0.22 : 0.28), radius: 10, x: 0, y: 5)
             .overlay {
                 if let year = championYear {
                     AnnualChampionLaurel(year: year, avatarSize: dynamicSize.playerImageWidth)
@@ -636,46 +613,6 @@ struct PlayerImageView: View {
                 .foregroundColor(.white)
                 .shadow(color: GameVisualStyle.labelShadow, radius: 3, x: 0, y: 1)
         }
-    }
-
-    private var avatarBackground: some View {
-        Circle()
-            .fill(
-                LinearGradient(
-                    colors: [
-                        avatarHighlight,
-                        avatarColor,
-                        avatarShadow
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .overlay(
-                Circle()
-                    .fill(Color.white.opacity(0.16))
-                    .blendMode(.softLight)
-            )
-            .overlay(
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                Color.white.opacity(0.18),
-                                Color.clear,
-                                Color.black.opacity(0.24)
-                            ],
-                            center: .init(x: 0.34, y: 0.24),
-                            startRadius: 2,
-                            endRadius: dynamicSize.playerImageWidth * 0.58
-                        )
-                    )
-            )
-    }
-
-    private func avatarInnerStroke(opacity: Double) -> some View {
-        Circle()
-            .strokeBorder(Color.white.opacity(opacity), lineWidth: 2)
     }
 
     private var actionRing: some View {

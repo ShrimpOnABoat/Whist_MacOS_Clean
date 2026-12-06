@@ -127,6 +127,22 @@ extension GameManager {
 
     private func orderedActionDisposition(for action: GameAction) -> OrderedActionDisposition {
         switch action.type {
+        case .startNewGame:
+            if currentGameStartSequence != nil, (1..<12).contains(gameState.round),
+               gameState.currentPhase != .waitingToStart {
+                return .ignoreAsStale("another start already began the current game")
+            }
+        case .sendDeck:
+            if let round = action.context?.round, round != gameState.round {
+                if round < gameState.round {
+                    return .ignoreAsStale("deck targets a completed round \(round)")
+                }
+                return .deferUntilReady("deck targets future round \(round)")
+            }
+            if action.context != nil && [.choosingTrump, .waitingForTrump, .bidding, .discard,
+                                         .showCard, .playingTricks, .grabTrick, .scoring].contains(gameState.currentPhase) {
+                return .ignoreAsStale("round has already been dealt")
+            }
         case .choseBet, .choseTrump, .cancelTrump, .discard:
             if let context = action.context {
                 if context.round < gameState.round {
@@ -212,6 +228,7 @@ extension GameManager {
     }
 
     func promoteReadyBufferedOrderedActionsToPending() {
+        guard !isRestoring else { return }
         var nextSequence = lastAppliedSequence + 1
         while let nextAction = buffered[nextSequence] {
             buffered.removeValue(forKey: nextAction.sequence)
@@ -221,7 +238,7 @@ extension GameManager {
         }
     }
 
-    private func drainBufferedOrderedActions() {
+    func drainBufferedOrderedActions() {
         while let nextAction = buffered[lastAppliedSequence + 1] {
             if shouldHoldActionBehindDeferredNewGame(nextAction) {
                 logger.log("Stopping buffered drain at \(nextAction.type) seq \(nextAction.sequence) until local player joins deferred new game.")
@@ -278,31 +295,38 @@ extension GameManager {
         let documentID = UUID().uuidString
         // Freeze the intended round/turn before waiting for the connection.
         let draft = GameAction(playerId: playerId, type: type, payload: payload,
-                               timestamp: Date().timeIntervalSince1970, sequence: 0,
+                               timestamp: Date().timeIntervalSince1970,
+                               // A new-game request declares the last action visible to its sender.
+                               sequence: type == .startNewGame ? lastAppliedSequence : 0,
                                context: makeActionContext(for: type, playerId: playerId))
         localActionCommitsInFlight += 1
         defer { localActionCommitsInFlight -= 1 }
 
-        for attempt in 0..<6 {
+        var attempt = 1
+        while true {
             guard !Task.isCancelled, generation == actionSyncGeneration else { return nil }
+            if type == .sendDeck, gameState.currentPhase != .dealingCards || draft.context?.round != gameState.round {
+                return nil
+            }
             do {
                 let action = try await actionStore.commitGameAction(draft, documentID: documentID)
                 guard generation == actionSyncGeneration else { return nil }
                 return action
             } catch {
-                logger.log("Action commit failed (attempt \(attempt + 1)/6): \(error.localizedDescription)")
+                logger.log("\(type) commit failed (attempt \(attempt)): \(error.localizedDescription)")
                 let error = error as NSError
                 let retryableCodes = [FirestoreErrorCode.unavailable.rawValue,
                                       FirestoreErrorCode.deadlineExceeded.rawValue,
                                       FirestoreErrorCode.aborted.rawValue]
                 guard error.domain == FirestoreErrorDomain,
-                      retryableCodes.contains(error.code), attempt < 5 else { return nil }
+                      retryableCodes.contains(error.code), attempt < 6 || type == .sendDeck else { return nil }
+                let delay = min(0.1 * pow(2, Double(min(attempt - 1, 9))), 30)
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(min(0.1 * pow(2, Double(attempt)), 2) * 1_000_000_000))
+                    try await Task.sleep(for: .seconds(delay))
                 } catch { return nil }
+                attempt += 1
             }
         }
-        return nil
     }
 
     private func commitActionWithSequence(type: GameAction.ActionType, payload: Data, playerId: PlayerId, onFailed: (() -> Void)? = nil, completion: @escaping (GameAction) -> Void) {
@@ -323,7 +347,14 @@ extension GameManager {
         logger.log("Handling action \(action.type) from \(action.playerId)")
         DispatchQueue.main.async {
             if action.type.isDurableOrdered {
-                self.receiveOrderedAction(action)
+                if self.isRestoring {
+                    // The replay owns the game state until it has applied its saved actions.
+                    if action.sequence > self.lastAppliedSequence {
+                        self.buffered[action.sequence] = action
+                    }
+                } else {
+                    self.receiveOrderedAction(action)
+                }
             } else if self.isActionValidInCurrentPhase(action.type) {
                 self.processImmediately(action)
             } else {
@@ -362,7 +393,7 @@ extension GameManager {
 
         case .choseBet:
             if let bet = try? JSONDecoder().decode(Int.self, from: action.payload) {
-                self.updateGameStateWithBet(from: action.playerId, with: bet)
+                self.updateGameStateWithBet(from: action.playerId, with: bet, sequence: action.sequence)
             } else {
                 logger.log("Failed to decode bet value.")
             }
@@ -561,7 +592,7 @@ extension GameManager {
     
     func sendStartNewGameAction(onCommitted: (() -> Void)? = nil) {
         logger.log("Sending start new game action to players")
-        guard let localPlayer = gameState.localPlayer else { return }
+        guard gameState.currentPhase == .waitingToStart, let localPlayer = gameState.localPlayer else { return }
         guard !gameState.playOrder.isEmpty else {
             logger.log("Unable to send startNewGame: playOrder is empty.")
             return
@@ -582,10 +613,21 @@ extension GameManager {
             return
         }
 
-        self.commitActionWithSequence(type: .startNewGame, payload: payloadData, playerId: localPlayer.id, onFailed: {
-            logger.log("Unable to build startNewGame action.")
-        }) { action in
-            self.sendCommittedOrTransientAction(action, onCommitted: onCommitted)
+        guard !isRestoring, !isRequestingNewGame else { return }
+        isRequestingNewGame = true
+        let generation = actionSyncGeneration
+        Task {
+            guard generation == actionSyncGeneration else { return }
+            defer {
+                if generation == actionSyncGeneration { isRequestingNewGame = false }
+            }
+            guard gameState.currentPhase == .waitingToStart else { return }
+            guard let action = await commitActionWithSequence(type: .startNewGame, payload: payloadData,
+                                                              playerId: localPlayer.id) else {
+                logger.log("Unable to build startNewGame action.")
+                return
+            }
+            sendCommittedOrTransientAction(action, onCommitted: onCommitted)
         }
     }
     
