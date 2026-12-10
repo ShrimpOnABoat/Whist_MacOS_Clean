@@ -22,19 +22,18 @@ struct TableCallPresence: Codable, Equatable {
     var sharedAudioWith: PlayerId?
 }
 
-/// Owns one media-only connection. Signaling travels over the game's data
-/// channel, but media uses a separate connection with no TURN relay.
+/// Owns one media-only connection. Signaling travels over the game's data channel.
 @MainActor
 final class TableCallPeer: NSObject {
     let attempt: UUID
-    let created = Date()
+    private(set) var unavailableSince: Date? = Date()
     private(set) var connection: RTCPeerConnection!
     private var microphoneSender: RTCRtpSender?
     private var pendingLocalCandidates: [RTCIceCandidate] = []
     private var pendingRemoteCandidates: [RTCIceCandidate] = []
     private var localDescriptionSent = false
     private var remoteDescriptionSet = false
-    private var playbackEnabled = true
+    private(set) var playbackEnabled = true
     private var closed = false
 
     var onSignal: ((TableCallSignal.Payload) -> Bool)?
@@ -46,26 +45,25 @@ final class TableCallPeer: NSObject {
         connection.receivers.lazy.compactMap { $0.track as? RTCVideoTrack }.first
     }
 
-    init?(attempt: UUID, factory: RTCPeerConnectionFactory, video: RTCVideoTrack) {
+    init?(attempt: UUID, factory: RTCPeerConnectionFactory, audio: RTCAudioTrack, video: RTCVideoTrack) {
         self.attempt = attempt
         super.init()
-        let configuration = RTCConfiguration()
-        configuration.sdpSemantics = .unifiedPlan
-        configuration.iceServers = [RTCIceServer(urlStrings: ["stun:stun.relay.metered.ca:80"])]
         guard let connection = factory.peerConnection(
-            with: configuration,
+            with: P2PConnectionManager.makeRTCConfiguration(),
             constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil),
             delegate: self
         ) else { return nil }
         self.connection = connection
 
-        // Reserve both media sections up front. Track toggles then need no new offer.
-        let audio = connection.addTransceiver(of: .audio)
-        microphoneSender = audio?.sender
-        guard let videoSender = connection.add(video, streamIds: ["whist-table"]), microphoneSender != nil else {
+        // WebRTC can match senders created by addTrack to an incoming offer.
+        guard let microphoneSender = connection.add(audio, streamIds: ["whist-table"]),
+              let videoSender = connection.add(video, streamIds: ["whist-table"]) else {
             connection.close()
             return nil
         }
+        self.microphoneSender = microphoneSender
+        // Reserve the audio section while muted without connecting the microphone.
+        microphoneSender.track = nil
         let parameters = videoSender.parameters
         for encoding in parameters.encodings {
             encoding.maxBitrateBps = 300_000
@@ -125,8 +123,7 @@ final class TableCallPeer: NSObject {
             throw CancellationError()
         }
         localDescriptionSent = true
-        for candidate in pendingLocalCandidates { send(candidate) }
-        pendingLocalCandidates.removeAll()
+        flushLocalCandidates()
     }
 
     private func accept(_ description: RTCSessionDescription) async throws {
@@ -140,8 +137,13 @@ final class TableCallPeer: NSObject {
         onChange?()
     }
 
-    private func send(_ candidate: RTCIceCandidate) {
-        _ = onSignal?(.candidate(attempt, candidate.sdp, candidate.sdpMLineIndex, candidate.sdpMid))
+    func flushLocalCandidates() {
+        guard localDescriptionSent, !closed else { return }
+        while let candidate = pendingLocalCandidates.first {
+            guard onSignal?(.candidate(attempt, candidate.sdp, candidate.sdpMLineIndex, candidate.sdpMid)) == true
+            else { return }
+            pendingLocalCandidates.removeFirst()
+        }
     }
 
     private func applyPlayback() {
@@ -166,7 +168,12 @@ extension TableCallPeer: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
         Task { @MainActor in
             guard !closed else { return }
-            if newState == .failed { onFailure?() } else { onChange?() }
+            if connected {
+                unavailableSince = nil
+            } else if unavailableSince == nil {
+                unavailableSince = Date()
+            }
+            if connection.connectionState == .failed { onFailure?() } else { onChange?() }
         }
     }
 
@@ -181,11 +188,8 @@ extension TableCallPeer: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
         Task { @MainActor in
             guard !closed else { return }
-            if localDescriptionSent {
-                send(candidate)
-            } else {
-                pendingLocalCandidates.append(candidate)
-            }
+            pendingLocalCandidates.append(candidate)
+            flushLocalCandidates()
         }
     }
 }

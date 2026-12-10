@@ -17,6 +17,9 @@ class PresenceManager: ObservableObject {
     private var localPlayerId: String? // Store the local player's ID
     private var connectedHandle: DatabaseHandle?
     private var localPlayerState: PlayerState = .idle
+    private(set) var isConnectedToServer = false
+    private(set) var publishedOnline = false
+    private var presencePublication: UUID?
     
     private var peerStatusListeners: [String: DatabaseHandle] = [:] // To keep track of listeners
     // Callback to inform GameManager
@@ -55,36 +58,67 @@ class PresenceManager: ObservableObject {
         self.databaseRef = Database.database().reference()
         self.connectedRef = databaseRef?.child(".info/connected")
         self.userStatusRef = databaseRef?.child("status/\(playerId)")
+        isConnectedToServer = false
+        publishedOnline = false
+        presencePublication = nil
         
         // Monitor connection state to Firebase
         connectedHandle = connectedRef?.observe(.value) { [weak self] snapshot in
-            guard let self = self, let connected = snapshot.value as? Bool, connected else {
-                logger.log("[Presence] Not connected to Firebase Realtime Database.")
-                return
-            }
-            guard self.localPlayerId == playerId, let statusRef = self.userStatusRef else { return }
-
-            // Register server-side cleanup before advertising this session online.
-            statusRef.onDisconnectUpdateChildValues([
-                "online": false,
-                "last_seen": ServerValue.timestamp()
-            ]) { [weak self] error, _ in
+            DispatchQueue.main.async {
                 guard let self, self.localPlayerId == playerId else { return }
+                self.isConnectedToServer = snapshot.value as? Bool == true
+                if self.isConnectedToServer {
+                    self.republishOnlineStatus()
+                } else {
+                    self.publishedOnline = false
+                    self.presencePublication = nil
+                }
+            }
+        }
+    }
+
+    func republishOnlineStatus() {
+        guard isConnectedToServer, let statusRef = userStatusRef else { return }
+        let publication = UUID()
+        presencePublication = publication
+        // Register cleanup before publishing presence for this database connection.
+        statusRef.onDisconnectUpdateChildValues([
+            "online": false,
+            "last_seen": ServerValue.timestamp()
+        ]) { [weak self] error, _ in
+            DispatchQueue.main.async {
+                guard let self, self.presencePublication == publication else { return }
                 if let error {
+                    self.publishedOnline = false
                     logger.log("[Presence] Could not register disconnect cleanup: \(error.localizedDescription)")
                     return
                 }
-                statusRef.setValue([
+                statusRef.updateChildValues([
                     "online": true,
                     "last_seen": ServerValue.timestamp(),
                     "sessionId": self.currentSessionId,
                     "state": self.localPlayerState.rawValue
-                ]) { error, _ in
-                    if let error {
-                        logger.log("[Presence] Could not publish online status: \(error.localizedDescription)")
+                ]) { [weak self] error, _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.presencePublication == publication else { return }
+                        self.publishedOnline = error == nil
+                        if let error {
+                            logger.log("[Presence] Could not publish online status: \(error.localizedDescription)")
+                        }
                     }
                 }
             }
+        }
+    }
+
+    func repairOnlineStatus() {
+        if isConnectedToServer {
+            republishOnlineStatus()
+        } else if databaseRef != nil {
+            // Restart the presence transport when Firebase reports it is already down.
+            let database = Database.database()
+            database.goOffline()
+            database.goOnline()
         }
     }
 

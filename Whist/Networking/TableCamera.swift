@@ -15,16 +15,16 @@ final class TableCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var session: AVCaptureSession? // sessionQueue
 
     // These are accessed on frameQueue.
-    private var activeOutput: AVCaptureVideoDataOutput?
-    private var nextDetection: Int64 = 0
-    private var target: CGRect?
-    private var framing: CGRect?
+    private var capture: (output: AVCaptureVideoDataOutput, device: AVCaptureDevice)?
+    private var framing = CameraFraming()
+    private var cropper = CameraFrameCropper()
 
     init(source: RTCVideoSource) {
         self.source = source
         capturer = RTCVideoCapturer(delegate: source)
         super.init()
-        source.adaptOutputFormat(toWidth: 320, height: 320, fps: 15)
+        let side = CameraFrameCropper.outputSide
+        source.adaptOutputFormat(toWidth: side, height: side, fps: 15)
     }
 
     func startCapture(deviceID: String) async throws {
@@ -37,14 +37,12 @@ final class TableCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     let session = AVCaptureSession()
                     let output = try self.configure(session, with: device)
                     self.frameQueue.sync {
-                        self.activeOutput = output
-                        self.nextDetection = 0
-                        self.target = nil
-                        self.framing = nil
+                        self.capture = (output, device)
+                        self.framing = CameraFraming()
                     }
                     session.startRunning()
                     guard session.isRunning else {
-                        self.frameQueue.sync { self.activeOutput = nil }
+                        self.frameQueue.sync { self.capture = nil }
                         throw CaptureError.cannotStart
                     }
                     self.session = session
@@ -59,7 +57,7 @@ final class TableCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     func stopCapture() async {
         await withCheckedContinuation { continuation in
             sessionQueue.async {
-                self.frameQueue.sync { self.activeOutput = nil }
+                self.frameQueue.sync { self.capture = nil }
                 self.session?.stopRunning()
                 self.session = nil
                 continuation.resume()
@@ -100,54 +98,139 @@ final class TableCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard output === activeOutput, let pixelBuffer = sample.imageBuffer else { return }
+        guard let capture, output === capture.output, let pixelBuffer = sample.imageBuffer else { return }
         let timestamp = sample.presentationTimeStamp
         guard timestamp.isNumeric else { return }
         let timeNs = timestamp.convertScale(1_000_000_000, method: .default).value
-        frame(pixelBuffer, timeNs: timeNs)
-    }
-
-    private func frame(_ pixelBuffer: CVPixelBuffer, timeNs: Int64) {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-
-        if timeNs >= nextDetection {
-            nextDetection = timeNs + 250_000_000
+        let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        let crop = framing.crop(in: size, at: timeNs, centerStageActive: capture.device.isCenterStageActive) {
             let request = VNDetectFaceRectanglesRequest()
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up)
             try? handler.perform([request])
-            let faces = request.results?.map(\.boundingBox) ?? []
-            let face = faces.max { score($0) < score($1) }
-            target = face.map {
-                CGRect(x: $0.minX * Double(width), y: (1 - $0.maxY) * Double(height),
-                       width: $0.width * Double(width), height: $0.height * Double(height))
-            }
+            return request.results?.map(\.boundingBox) ?? []
+        }
+        guard let framed = cropper.render(pixelBuffer, crop: crop) else { return }
+        source.capturer(capturer, didCapture: RTCVideoFrame(buffer: framed, rotation: ._0, timeStampNs: timeNs))
+    }
+}
+
+private struct CameraFraming {
+    private var frameSize = CGSize.zero
+    private var lastFrameTime = Int64.min
+    private var nextDetection = Int64.min
+    private var trackedFace: (box: CGRect, time: Int64)?
+    private var previousCrop: CGRect?
+
+    mutating func crop(in size: CGSize, at time: Int64, centerStageActive: Bool,
+                       detectFaces: () -> [CGRect]) -> CGRect {
+        if size != frameSize || time < lastFrameTime {
+            self = CameraFraming()
+            frameSize = size
+        }
+        lastFrameTime = time
+
+        let shortSide = min(size.width, size.height)
+        let wideCrop = CGRect(x: (size.width - shortSide) / 2, y: (size.height - shortSide) / 2,
+                              width: shortSide, height: shortSide)
+        if centerStageActive {
+            // The camera already pans and zooms this feed.
+            trackedFace = nil
+            nextDetection = time
+            previousCrop = wideCrop
+            return wideCrop
         }
 
-        let shortSide = Double(min(width, height))
-        let size = target.map { min(shortSide, max(shortSide * 0.46, max($0.width, $0.height) * 1.7)) } ?? shortSide
-        let x = target?.midX ?? Double(width) / 2
-        let y = target?.midY ?? Double(height) / 2
-        let desired = CGRect(x: x - size / 2, y: y - size / 2, width: size, height: size)
-        let previous = framing ?? desired
-        let smoothed = CGRect(x: previous.minX + (desired.minX - previous.minX) * 0.15,
-                              y: previous.minY + (desired.minY - previous.minY) * 0.15,
-                              width: previous.width + (desired.width - previous.width) * 0.15,
-                              height: previous.height + (desired.height - previous.height) * 0.15)
-        framing = smoothed
-        let side = min(Int(smoothed.width), width, height) & ~1
-        guard side > 0 else { return }
-        let cropX = min(max(0, Int(smoothed.minX)), width - side) & ~1
-        let cropY = min(max(0, Int(smoothed.minY)), height - side) & ~1
-        let output = Int32(min(side, 320))
-        let cropped = RTCCVPixelBuffer(pixelBuffer: pixelBuffer, adaptedWidth: output, adaptedHeight: output,
-                                       cropWidth: Int32(side), cropHeight: Int32(side),
-                                       cropX: Int32(cropX), cropY: Int32(cropY))
-        source.capturer(capturer, didCapture: RTCVideoFrame(buffer: cropped, rotation: ._0, timeStampNs: timeNs))
+        if time >= nextDetection {
+            nextDetection = time + 250_000_000
+            updateFace(detectFaces(), at: time)
+        }
+
+        var desired = wideCrop
+        if let face = trackedFace?.box {
+            let faceSide = max(face.width * size.width, face.height * size.height)
+            // Leave room around the face inside the circular portrait and cap the zoom at about 1.4×.
+            let side = min(shortSide, max(shortSide * 0.72, faceSide * 2.25))
+            // Vision boxes use a bottom-left origin. Pixel-buffer crops use top-left.
+            let x = min(max(face.midX * size.width - side / 2, 0), size.width - side)
+            let y = min(max((1 - face.midY) * size.height - side / 2, 0), size.height - side)
+            desired = CGRect(x: x, y: y, width: side, height: side)
+        }
+
+        let previous = previousCrop ?? wideCrop
+        let smoothing = 0.15
+        let side = previous.width + (desired.width - previous.width) * smoothing
+        let crop = CGRect(x: previous.minX + (desired.minX - previous.minX) * smoothing,
+                          y: previous.minY + (desired.minY - previous.minY) * smoothing,
+                          width: side, height: side)
+        previousCrop = crop
+        return crop
     }
 
-    private func score(_ face: CGRect) -> Double {
-        let distance = hypot(face.midX - 0.5, face.midY - 0.5)
+    private mutating func updateFace(_ faces: [CGRect], at time: Int64) {
+        if let trackedFace, time - trackedFace.time >= 750_000_000 {
+            self.trackedFace = nil
+        }
+        let previous = trackedFace?.box
+        let candidates = previous.map { face in
+            let searchArea = face.insetBy(dx: -0.05, dy: -0.05)
+            return faces.filter { searchArea.intersects($0) }
+        } ?? faces
+        let center = previous.map { CGPoint(x: $0.midX, y: $0.midY) } ?? CGPoint(x: 0.5, y: 0.5)
+        if let face = candidates.max(by: { score($0, near: center) < score($1, near: center) }) {
+            trackedFace = (face, time)
+        }
+    }
+
+    private func score(_ face: CGRect, near center: CGPoint) -> CGFloat {
+        let distance = hypot(face.midX - center.x, face.midY - center.y)
         return face.width * face.height / (0.2 + distance)
+    }
+}
+
+private struct CameraFrameCropper {
+    static let outputSide: Int32 = 320
+
+    private var pool: CVPixelBufferPool?
+    private var poolFormat: OSType?
+    private var scratch: [UInt8] = []
+
+    mutating func render(_ input: CVPixelBuffer, crop: CGRect) -> RTCCVPixelBuffer? {
+        let outputSide = Self.outputSide
+        let side = Int32(crop.width.rounded()) & ~1
+        guard side > 0 else { return nil }
+        // NV12 needs an even crop origin and size for chroma alignment.
+        let x = min(Int32(crop.minX.rounded()), Int32(CVPixelBufferGetWidth(input)) - side) & ~1
+        let y = min(Int32(crop.minY.rounded()), Int32(CVPixelBufferGetHeight(input)) - side) & ~1
+        let format = CVPixelBufferGetPixelFormatType(input)
+        if pool == nil || poolFormat != format {
+            let attributes: [String: Any] = [
+                kCVPixelBufferWidthKey as String: outputSide,
+                kCVPixelBufferHeightKey as String: outputSide,
+                kCVPixelBufferPixelFormatTypeKey as String: format,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            pool = nil
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else {
+                return nil
+            }
+            poolFormat = format
+        }
+        var output: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) == kCVReturnSuccess,
+              let output else { return nil }
+
+        // Give the preview and encoder the same already-cropped pixels, even when WebRTC adapts resolution.
+        let cropped = RTCCVPixelBuffer(pixelBuffer: input, adaptedWidth: outputSide, adaptedHeight: outputSide,
+                                       cropWidth: side, cropHeight: side, cropX: x, cropY: y)
+        let scratchSize = Int(cropped.bufferSizeForCroppingAndScaling(toWidth: outputSide, height: outputSide))
+        if scratch.count < scratchSize {
+            scratch = [UInt8](repeating: 0, count: scratchSize)
+        }
+        let success = scratch.withUnsafeMutableBufferPointer { bytes in
+            cropped.cropAndScale(to: output, withTempBuffer: bytes.baseAddress)
+        }
+        guard success else { return nil }
+        return RTCCVPixelBuffer(pixelBuffer: output)
     }
 }

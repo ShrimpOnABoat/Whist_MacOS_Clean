@@ -51,6 +51,14 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert("Réparer la connexion", isPresented: Binding(
+            get: { gameManager.networkRepairMessage != nil },
+            set: { if !$0 { gameManager.networkRepairMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { gameManager.networkRepairMessage = nil }
+        } message: {
+            Text(gameManager.networkRepairMessage ?? "")
+        }
         .task(id: preferences.playerId) {
             if !preferences.playerId.isEmpty { await gameManager.refreshAnnualChampion() }
         }

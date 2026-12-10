@@ -177,26 +177,9 @@ extension GameManager {
 
             // Inject validation logic into signaling manager
             signalingManager.validateSession = { [weak self = self] (peerId, incomingSessionId) in
-                guard self != nil else { return false }
-                guard let expectedSessionId = PresenceManager.shared.getSessionId(for: peerId) else {
-                    logger.log("⚠️ Validating Session for \(peerId): Unknown expected session. Allowing (will be reconciled by presence).")
-                    return true
-                }
-                guard let incoming = incomingSessionId else {
-                    logger.log("⚠️ Validating Session for \(peerId): Incoming signal has no session ID. Rejecting.")
-                    return false
-                }
-                let isValid = (expectedSessionId == incoming)
-                if !isValid {
-                    logger.log("⛔️ Session Mismatch for \(peerId). Expected: \(expectedSessionId), Got: \(incoming)")
-                    Task {
-                        await FirebaseSignalingManager.shared.clearIncomingSignalingDocumentIfSessionMatches(
-                            from: peerId,
-                            to: localPlayerIdEnum,
-                            staleSessionId: incoming)
-                    }
-                }
-                return isValid
+                guard let self, self.gameState.getPlayer(by: peerId).firebasePresenceOnline,
+                      let session = PresenceManager.shared.getSessionId(for: peerId) else { return false }
+                return session == incomingSessionId
             }
 
             // Assign FSM callbacks
@@ -208,6 +191,10 @@ extension GameManager {
             }
             signalingManager.onRemoteIceCandidateReceived = { [weak self = self] (fromId, candidate, attemptId) in
                 self?.handleReceivedRemoteIceCandidate(from: fromId, candidate: candidate, attemptId: attemptId)
+            }
+            signalingManager.onRepairRequested = { [weak self] peerId, senderSession, recipientSession in
+                self?.handleConnectionRepairRequest(from: peerId, senderSession: senderSession,
+                                                    recipientSession: recipientSession)
             }
             
             setupConnectionManagerCallbacks(localPlayerId: localPlayerIdEnum)
@@ -226,6 +213,114 @@ extension GameManager {
             networkingStarted = true
             sendStateToPlayers()
             setupSignaling()
+        }
+    }
+
+    func repairNetwork() async {
+        guard !isRepairingNetwork, networkingStarted,
+              let localId = PlayerId(rawValue: preferences.playerId) else { return }
+        isRepairingNetwork = true
+        defer { isRepairingNetwork = false }
+
+        let presence = PresenceManager.shared
+        let session = presence.currentSessionId
+        let otherIds = PlayerId.allCases.filter { $0 != localId }
+        let initialProblems = otherIds.filter { !hasHealthyGameConnection(to: $0) }
+        let oldAttempts = activeP2PAttemptIds
+        var requested: Set<PlayerId> = []
+        func repair(_ id: PlayerId) {
+            guard requested.insert(id).inserted else { return }
+            lastRecoveredActionByPeer.removeValue(forKey: id)
+            let peer = gameState.getPlayer(by: id)
+            let peerSession = peer.firebasePresenceOnline ? presence.getSessionId(for: id) : nil
+            signalingManager.requestConnectionRepair(from: localId, session: session, to: id, peerSession: peerSession)
+            restartGameConnectionIfOfferer(to: id, localId: localId)
+        }
+        presence.repairOnlineStatus()
+        presence.startMonitoringPeerPresence(for: otherIds, localPlayerId: localId)
+        signalingManager.setupFirebaseListeners(localPlayerId: localId, resetState: false)
+        restartActionSequenceObservation()
+        for id in initialProblems { repair(id) }
+
+        // Try immediately even if no counter notification arrived for the missing move.
+        let recovery = await recoverActions(from: nextMissingActionSequence)
+        guard preferences.playerId == localId.rawValue else { return }
+
+        let recentlyRecovered = Date().addingTimeInterval(-20)
+        for id in otherIds where !hasHealthyGameConnection(to: id)
+            || (lastRecoveredActionByPeer[id] ?? .distantPast) >= recentlyRecovered {
+            repair(id)
+            lastRecoveredActionByPeer.removeValue(forKey: id)
+        }
+        let affectedPeers = otherIds.filter { requested.contains($0) }
+
+        // A link can report open while its replacement is still being negotiated.
+        func repaired(_ id: PlayerId) -> Bool {
+            hasHealthyGameConnection(to: id) &&
+                (initialProblems.contains(id) || activeP2PAttemptIds[id] != oldAttempts[id])
+        }
+        for _ in 0..<24 {
+            if affectedPeers.allSatisfy(repaired) { break }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+        guard preferences.playerId == localId.rawValue else { return }
+
+        var results: [String] = []
+        switch recovery {
+        case .recovered(0):
+            results.append(needsActionCatchUp ? "Des actions sont encore attendues." : "Aucune nouvelle action trouvée.")
+        case .recovered(let count):
+            results.append(count == 1 ? "1 action récupérée." : "\(count) actions récupérées.")
+        case .failed:
+            results.append("Impossible de vérifier les actions enregistrées pour le moment.")
+        case .deferred:
+            results.append("La vérification des actions reprendra dès que possible.")
+        }
+        let restored = affectedPeers.filter(repaired).map(\.displayName)
+        let waiting = affectedPeers.filter { !repaired($0) }.map(\.displayName)
+        if !restored.isEmpty {
+            results.append("Connexion rétablie avec \(restored.joined(separator: ", ")).")
+        }
+        if !waiting.isEmpty {
+            results.append("Reconnexion demandée pour \(waiting.joined(separator: ", ")).")
+        }
+        if affectedPeers.isEmpty {
+            results.append("Les connexions de jeu sont actives.")
+        }
+        if !presence.publishedOnline {
+            results.append("La présence locale reste à confirmer.")
+        }
+        networkRepairMessage = results.joined(separator: "\n")
+    }
+
+    private func hasHealthyGameConnection(to peerId: PlayerId) -> Bool {
+        let peer = gameState.getPlayer(by: peerId)
+        return peer.firebasePresenceOnline && peer.isP2PConnected && connectionManager.hasOpenDataChannels(with: peerId)
+    }
+
+    private func handleConnectionRepairRequest(from peerId: PlayerId, senderSession: String, recipientSession: String?) {
+        let presence = PresenceManager.shared
+        guard networkingStarted, let localId = PlayerId(rawValue: preferences.playerId),
+              recipientSession == nil || recipientSession == presence.currentSessionId,
+              gameState.getPlayer(by: peerId).firebasePresenceOnline == false ||
+                  presence.getSessionId(for: peerId) == senderSession else { return }
+
+        presence.repairOnlineStatus()
+        presence.startMonitoringPeerPresence(for: [peerId], localPlayerId: localId)
+        restartGameConnectionIfOfferer(to: peerId, localId: localId)
+        scheduleCatchUp(reason: "Peer requested connection repair", force: true, delay: 0)
+    }
+
+    private func restartGameConnectionIfOfferer(to peerId: PlayerId, localId: PlayerId) {
+        guard shouldOffer(from: localId, to: peerId) else { return }
+        resetReconnectRetries(for: peerId)
+        if gameState.getPlayer(by: peerId).firebasePresenceOnline {
+            attemptP2PConnection(with: peerId, reason: "Requested connection repair")
+        } else {
+            cancelConnectionTimer(for: peerId)
+            cancelIceDisconnectionTimer(for: peerId)
+            connectionManager.closeConnection(for: peerId)
+            updatePlayerConnectionPhase(playerId: peerId, phase: .idle)
         }
     }
     
@@ -327,7 +422,7 @@ extension GameManager {
         }
         
         connectionManager.onConnectionEstablished = { [weak self] peerId in
-            guard let self = self else { return }
+            guard let self, self.gameState.getPlayer(by: peerId).connectionPhase != .connected else { return }
             logger.logRTC("✅ P2P Connection established with \(peerId.rawValue)")
             self.resetReconnectRetries(for: peerId)
             self.cancelConnectionTimer(for: peerId)
@@ -346,88 +441,39 @@ extension GameManager {
             }
         }
         
-        connectionManager.onError = { [weak self] (peerId, error) in
-            Task { @MainActor in
-                guard let self = self else { return }
-                logger.log("❌ P2P Error with \(peerId.rawValue): \(error.localizedDescription)")
-                self.cancelConnectionTimer(for: peerId)
-                self.cancelIceDisconnectionTimer(for: peerId)
-                self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
-                self.scheduleReconnectAttempt(for: peerId, reason: "P2P error", fallbackPhase: .failed)
-            }
+        connectionManager.onError = { [weak self] peerId, error in
+            guard let self else { return }
+            logger.log("P2P error with \(peerId.rawValue): \(error.localizedDescription)")
+            self.connectionManager.closeConnection(for: peerId)
+            self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
+            self.scheduleCatchUp(reason: "Game data channel lost", force: true)
+            self.scheduleReconnectAttempt(for: peerId, reason: "P2P error", fallbackPhase: .failed)
         }
-        
-        connectionManager.onIceConnectionStateChanged = { [weak self] (peerId, newState) in
-            Task { @MainActor in
-                guard let self = self else { return }
-                let player = self.gameState.getPlayer(by: peerId)
-                logger.logRTC("GM: ICE Connection State for \(peerId.rawValue) changed to \(newState.rawValue). Current P2P phase: \(player.connectionPhase.rawValue)")
 
-                switch newState {
-                case .connected, .completed:
-                    self.cancelIceDisconnectionTimer(for: peerId) // Successfully connected or reconnected
-                    // Only update to .connected if not already there.
-                    // If it was .iceReconnecting, this means recovery was successful.
-                    if player.connectionPhase != .connected {
-                        logger.logRTC("GM: ICE for \(peerId.rawValue) is now \(newState.rawValue). Updating phase to .connected.")
-                        self.updatePlayerConnectionPhase(playerId: peerId, phase: .connected)
-                    } else {
-                        logger.logRTC("GM: ICE for \(peerId.rawValue) is \(newState.rawValue), phase already .connected.")
-                    }
-                    
-                    // Catchup in case actions were sent while we were offline
-                    self.scheduleCatchUp(reason: "ICE \(newState.rawValue) for \(peerId.rawValue)", force: true)
-
-                case .disconnected:
-                    // ICE connection is temporarily lost. Try to recover.
-                    // Only start recovery if we are in a state that expects an active connection
-                    // or already trying to connect/reconnect.
-                    if player.connectionPhase == .connected ||
-                       player.connectionPhase == .connecting ||
-                       player.connectionPhase == .exchangingNetworkInfo ||
-                       player.connectionPhase == .iceReconnecting { // If already reconnecting, restart timer
-                        logger.logRTC("GM: ICE for \(peerId.rawValue) is .disconnected. Updating phase to .iceReconnecting and starting recovery timer.")
-                        self.updatePlayerConnectionPhase(playerId: peerId, phase: .iceReconnecting)
-                        self.startIceDisconnectionTimer(for: peerId)
-                    } else {
-                        logger.logRTC("GM: ICE for \(peerId.rawValue) is .disconnected, but current phase \(player.connectionPhase.rawValue) does not warrant ICE recovery attempt now (e.g., still in SDP negotiation or already failed/idle).")
-                    }
-
-                case .failed, .closed:
-                    // These are handled by connectionManager.onError, which will set phase to .failed.
-                    // We also cancel any lingering ICE recovery timer here just in case.
-                    logger.logRTC("GM: ICE for \(peerId.rawValue) is \(newState.rawValue). This should be handled by P2PCM's onError. Cancelling ICE recovery timer if any.")
-                    self.cancelIceDisconnectionTimer(for: peerId)
-                    // If not already failed, mark it as such.
-                    // The onError callback in P2PCM should lead to updatePlayerConnectionPhase(.failed)
-                    if player.connectionPhase != .failed && player.connectionPhase != .disconnected {
-                         // This is a fallback; onError should primarily handle this.
-                         self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
-                         self.connectionManager.closeConnection(for: peerId) // Ensure cleanup
-                    }
-
-
-                case .checking:
-                    // Player's phase might be .connecting or .exchangingNetworkInfo
-                    // If it was .iceReconnecting, this is a good sign.
-                    if player.connectionPhase == .iceReconnecting {
-                        logger.logRTC("GM: ICE for \(peerId.rawValue) is .checking (was .iceReconnecting). Recovery seems in progress.")
-                    } else if player.connectionPhase != .connected &&
-                              player.connectionPhase != .failed &&
-                              player.connectionPhase != .disconnected {
-                        // Update to .connecting if in an earlier phase like .exchangingNetworkInfo
-                        if [.initiating, .offering, .waitingForAnswer, .answering, .waitingForOffer, .exchangingNetworkInfo].contains(player.connectionPhase) {
-                            self.updatePlayerConnectionPhase(playerId: peerId, phase: .connecting)
-                        }
-                    }
-                case .new:
-                    logger.logRTC("GM: ICE for \(peerId.rawValue) is .new.")
-                default:
-                    logger.logRTC("GM: ICE for \(peerId.rawValue) entered an unknown state: \(newState.rawValue).")
+        connectionManager.onIceConnectionStateChanged = { [weak self] peerId, newState in
+            guard let self else { return }
+            let phase = self.gameState.getPlayer(by: peerId).connectionPhase
+            switch newState {
+            case .connected, .completed:
+                // ICE can connect before SCTP can send game actions.
+                if self.connectionManager.hasOpenDataChannels(with: peerId) {
+                    self.connectionManager.onConnectionEstablished?(peerId)
                 }
+            case .disconnected:
+                if [.connected, .connecting, .exchangingNetworkInfo].contains(phase) {
+                    self.updatePlayerConnectionPhase(playerId: peerId, phase: .iceReconnecting)
+                    self.startIceDisconnectionTimer(for: peerId)
+                    self.scheduleCatchUp(reason: "ICE disconnected", force: true)
+                }
+            case .checking:
+                if [.initiating, .offering, .waitingForAnswer, .answering, .waitingForOffer, .exchangingNetworkInfo].contains(phase) {
+                    self.updatePlayerConnectionPhase(playerId: peerId, phase: .connecting)
+                }
+            default:
+                break
             }
         }
-        
+
         connectionManager.onSignalingStateChanged = { [weak self] (peerId, newState) in
             guard self != nil else { return }
             logger.logRTC("GM: Signaling State for \(peerId) changed to \(newState.rawValue)")
@@ -537,224 +583,75 @@ extension GameManager {
         // Clean up local WebRTC resources for this peer
         connectionManager.closeConnection(for: peerId)
         
-        let localPlayerId = PlayerId(rawValue: preferences.playerId)!
-        
-        Task {
-            logger.logRTC("GM: Timeout - Attempting to clear signaling documents between \(localPlayerId.rawValue) and \(peerId.rawValue).")
-            do {
-                // Clear signaling documents for this specific pair
-                try await FirebaseSignalingManager.shared.clearSignalingDocuments(between: localPlayerId, and: peerId)
-                logger.logRTC("GM: Timeout - Successfully cleared signaling documents for pair involving \(peerId.rawValue).")
-                
-                // After clearing, if the peer is still marked as online by PresenceManager,
-                // try to re-initiate the connection.
-                if let player = gameState.players.first(where: { $0.id == peerId }), player.firebasePresenceOnline {
-                    self.scheduleReconnectAttempt(for: peerId, reason: "Connection timeout", fallbackPhase: .disconnected)
-                } else {
-                    logger.logRTC("GM: Timeout - Peer \(peerId.rawValue) is not online or not found. Will not auto-retry now.")
-                }
-            } catch {
-                logger.log("GM: Timeout - FAILED to clear signaling documents for pair involving \(peerId.rawValue): \(error.localizedDescription)")
-            }
-        }
+        // A peer may already be publishing the next offer. Leave its document intact.
+        scheduleReconnectAttempt(for: peerId, reason: "Connection timeout", fallbackPhase: .disconnected)
     }
-    
-    // MARK: Handler methods
+
     @MainActor
     func handleReceivedOffer(from peerId: PlayerId, sdp: RTCSessionDescription, attemptId: String) {
-        guard gameState.getPlayer(by: peerId).firebasePresenceOnline else {
-            logger.logRTC("GM: handleReceivedOffer: Received offer from \(peerId.rawValue), but they are marked as OFFLINE. Ignoring stale offer.")
-            return
-        }
-        logger.logRTC("GM: handleReceivedOffer: CALLED for \(peerId.rawValue), attempt=\(attemptId). SDP Type: \(sdp.type.rawValue). Current phase for \(peerId.rawValue): \(self.gameState.getPlayer(by: peerId).connectionPhase.rawValue)")
-        
-        // Pull or create the RTCPeerConnection for this peer
-        let connection = connectionManager.makePeerConnection(for: peerId)
-        // Only accept if WebRTC is in a state that can take a new remote offer
-        let localPlayerId = PlayerId(rawValue: preferences.playerId)!
-        let iShouldOffer = shouldOffer(from: localPlayerId, to: peerId)
-        
-        if iShouldOffer && (connection.signalingState == .haveLocalOffer || connection.signalingState == .stable) {
-            // I am the offerer, and I've either sent an offer or connection is stable.
-            // This incoming offer is either a glare case or a duplicate.
-            logger.logRTC("GM: handleReceivedOffer: I am designated offerer (\(localPlayerId.rawValue) to \(peerId.rawValue)) and my state is \(connection.signalingState.rawValue). Ignoring incoming offer from \(peerId.rawValue) to prevent glare or reprocessing.")
-            return
-        }
+        guard let localId = PlayerId(rawValue: preferences.playerId),
+              !shouldOffer(from: localId, to: peerId),
+              gameState.getPlayer(by: peerId).firebasePresenceOnline,
+              activeP2PAttemptId(for: peerId) != attemptId else { return }
 
+        // A new attempt replaces a half-open connection even if its local state still says connected.
+        resetReconnectRetries(for: peerId)
+        connectionManager.closeConnection(for: peerId)
         adoptP2PAttemptId(attemptId, for: peerId, reason: "received offer")
-        
-        if !iShouldOffer { // I am the designated answerer...
-            // ... and I have already processed an offer and sent an answer (my PC state for them is stable, or I'm exchanging ICE).
-            // RTCSignalingState.stable (0) means negotiation is complete.
-            // RTCSignalingState.haveLocalPrAnswer / haveRemotePrAnswer also indicate I've answered.
-            // If player's connectionPhase indicates I've already answered or connected...
-//            let playerForPeer = gameState.getPlayer(by: peerId)
-//            if playerForPeer.connectionPhase == .answering ||
-//                playerForPeer.connectionPhase == .exchangingNetworkInfo ||
-//                playerForPeer.connectionPhase == .connecting ||
-//                playerForPeer.connectionPhase == .connected {
-//                if connection.signalingState == .stable {
-//                    logger.logRTC("GM: handleReceivedOffer: I am designated answerer (\(localPlayerId.rawValue) for \(peerId.rawValue)), but my PlayerPhase for them is \(playerForPeer.connectionPhase.rawValue) and PC state is stable. Ignoring likely duplicate/late offer from \(peerId.rawValue).")
-//                    return
-//                }
-//            }
-            if connection.signalingState == .stable {
-                let playerForPeer = gameState.getPlayer(by: peerId)
-                let expectedSessionId = PresenceManager.shared.getSessionId(for: peerId)
-                if playerForPeer.connectionPhase == .connected,
-                   let connectedSessionId = playerForPeer.connectedSessionId,
-                   connectedSessionId == expectedSessionId {
-                    logger.logRTC("GM: handleReceivedOffer: Ignoring replayed offer from \(peerId.rawValue) because the session is unchanged and the connection is healthy.")
-                    return
-                }
-
-                logger.logRTC("GM: handleReceivedOffer: Received OFFER on a STABLE connection from \(peerId). Session changed or connection is unhealthy. Resetting connection.")
-                
-                // Close the existing internal connection to clear state
-                connectionManager.closeConnection(for: peerId)
-                
-                // We intentionally do NOT return here. We proceed to create the answer
-                // using a fresh connection created in the next steps or by the createAnswer call.
-            }
-        }
-        
-        // If signaling state is stable, and we receive an offer, it's a re-negotiation or a late/duplicate.
-        // If we are not expecting an offer (e.g., we sent one), we might need to handle glare.
-        // For now, let's assume if we get here, we should process it if we haven't established a connection yet.
-        // The key is the `connection.signalingState` before setting remote description.
-        // It should be `stable` (initial state) or `haveRemoteOffer` (if a previous offer was received but not answered yet).
-        // It should NOT be `haveLocalOffer` (I sent offer, waiting for answer) or `haveLocalPrAnswer` or `haveRemotePrAnswer`.
-        
-        if connection.signalingState != .stable && connection.signalingState != .haveRemoteOffer {
-            // This check is a bit too simple, need to consider re-negotiation.
-            // For initial connection, if I'm the answerer, my state for them should be .stable or .waitingForOffer which maps to .stable PC state.
-            logger.logRTC("GM: handleReceivedOffer: Received offer from \(peerId.rawValue), but my SignalingState for them is \(connection.signalingState.rawValue). This might be unexpected. Proceeding cautiously.")
-        }
-        
-        // Update phase: we are now going to answer
-        self.updatePlayerConnectionPhase(playerId: peerId, phase: .answering)
-        
-        Task { [self] in // Perform async WebRTC operations
-            
-            // Create answer
-            self.connectionManager.createAnswer(to: peerId, from: sdp) { [weak self] answeredPeerId, result in
-                guard let self = self else { return }
-                switch result {
-                case .success(let answerSdp):
-                    logger.logRTC("GM: Created answer for \(answeredPeerId). Sending...")
-                    Task {
-                        do {
-                            try await self.signalingManager.sendAnswer(
-                                from: localPlayerId,
-                                to: answeredPeerId,
-                                sdp: answerSdp,
-                                sessionId: PresenceManager.shared.currentSessionId,
-                                attemptId: attemptId)
-                            logger.logRTC("GM: Successfully sent answer to \(answeredPeerId)")
-                            // Now we are waiting for the connection to establish, ICE exchange is likely ongoing
-                            // The phase might already be .exchangingNetworkInfo due to local ICE generation
-                            // or can be explicitly set.
-                            if self.gameState.getPlayer(by: answeredPeerId).connectionPhase != .exchangingNetworkInfo {
-                                self.updatePlayerConnectionPhase(playerId: answeredPeerId, phase: .exchangingNetworkInfo) // Or a more specific "WaitingForConnection"
-                            }
-                            self.connectionManager.flushPendingIce(for: answeredPeerId)
-                            
-                            // Clear the offer field in Firestore (optional, but good practice)
-                            let offerPath = "offer"
-                            let docId = self.signalingManager.documentName(from: answeredPeerId, to: PlayerId(rawValue: self.preferences.playerId)!) // FSM needs public documentName
-                            try? await Firestore.firestore().collection("signaling").document(docId).updateData([offerPath: FieldValue.delete()])
-                            logger.logRTC("GM: Cleared offer field for \(answeredPeerId) in \(docId)")
-                        } catch {
-                            logger.log("GM: Error sending answer to \(answeredPeerId): \(error)")
-                            self.updatePlayerConnectionPhase(playerId: answeredPeerId, phase: .failed)
-                        }
+        updatePlayerConnectionPhase(playerId: peerId, phase: .answering)
+        connectionManager.createAnswer(to: peerId, from: sdp) { [weak self] _, result in
+            Task { @MainActor in
+                guard let self, self.isCurrentNegotiation(attemptId, with: peerId) else { return }
+                do {
+                    try await self.signalingManager.sendAnswer(
+                        from: localId, to: peerId, sdp: result.get(),
+                        sessionId: PresenceManager.shared.currentSessionId, attemptId: attemptId)
+                    guard self.isCurrentNegotiation(attemptId, with: peerId) else { return }
+                    if self.gameState.getPlayer(by: peerId).connectionPhase == .answering {
+                        self.updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
                     }
-                case .failure(let err):
-                    logger.log("GM: Failed to create answer for \(answeredPeerId): \(err)")
-                    self.updatePlayerConnectionPhase(playerId: answeredPeerId, phase: .failed)
+                    self.connectionManager.localDescriptionPublished(for: peerId)
+                } catch {
+                    self.failNegotiation(attemptId, with: peerId, error: error)
                 }
             }
-            
         }
     }
-    
+
     @MainActor
     func handleReceivedAnswer(from peerId: PlayerId, sdp: RTCSessionDescription, attemptId: String) {
-        logger.logRTC("GM: Handling received ANSWER from \(peerId.rawValue), attempt=\(attemptId)")
-        guard validateP2PAttemptId(attemptId, for: peerId, context: "answer") else { return }
-        
-        guard let signalingState = connectionManager.signalingState(for: peerId) else {
-            logger.log("GM: Warning: Received answer from \(peerId), but no peer connection exists. THIS SHOULD NOT HAPPEN IF OFFER WAS SENT.")
-            self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
-            return
-        }
-        
-        if signalingState == .haveLocalOffer {
-            logger.logRTC("GM: SignalingState is haveLocalOffer for \(peerId), proceeding to set remote answer.")
-            self.updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
-            
-            connectionManager.setRemoteDescription(for: peerId, sdp) { [weak self] error in
-                guard let self = self else { return }
-                if let error {
-                    logger.log("GM: Failed to set remote answer from \(peerId): \(error.localizedDescription)")
-                    Task { @MainActor in
-                        self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
-                    }
-                    return
-                }
-
-                logger.logRTC("GM: Remote answer from \(peerId) set successfully.")
-                self.connectionManager.flushPendingIce(for: peerId)
-
-                Task {
-                    let answerPath = "answer"
-                    let docId = self.signalingManager.documentName(from: peerId, to: PlayerId(rawValue: self.preferences.playerId)!)
-                    try? await Firestore.firestore().collection("signaling").document(docId).updateData([answerPath: FieldValue.delete()])
-                    logger.logRTC("GM: Cleared answer field for \(peerId) in \(docId)")
-                }
+        guard validateP2PAttemptId(attemptId, for: peerId, context: "answer"),
+              connectionManager.signalingState(for: peerId) == .haveLocalOffer else { return }
+        updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
+        connectionManager.setRemoteDescription(for: peerId, sdp) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor in
+                self?.failNegotiation(attemptId, with: peerId, error: error)
             }
-        } else {
-            logger.logRTC("GM: Received answer from \(peerId), but SignalingState is \(signalingState.rawValue) (expected haveLocalOffer). Ignoring duplicate/late answer.")
         }
     }
-    
-    
+
+    private func isCurrentNegotiation(_ attemptId: String, with peerId: PlayerId) -> Bool {
+        activeP2PAttemptId(for: peerId) == attemptId && connectionManager.signalingState(for: peerId) != nil
+    }
+
+    private func failNegotiation(_ attemptId: String, with peerId: PlayerId, error: Error) {
+        guard isCurrentNegotiation(attemptId, with: peerId) else { return }
+        logger.log("P2P negotiation with \(peerId.rawValue) failed: \(error.localizedDescription)")
+        connectionManager.closeConnection(for: peerId)
+        updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
+        scheduleReconnectAttempt(for: peerId, reason: "Signaling failed", fallbackPhase: .disconnected)
+    }
+
     @MainActor
     func handleReceivedRemoteIceCandidate(from peerId: PlayerId, candidate: RTCIceCandidate, attemptId: String) {
-        guard validateP2PAttemptId(attemptId, for: peerId, context: "ICE candidate") else { return }
-
-        let player = self.gameState.getPlayer(by: peerId)
-        logger.logRTC("Handling received ICE candidate from \(peerId.rawValue), attempt=\(attemptId). Current phase for peer \(peerId.rawValue) is \(player.connectionPhase.rawValue).")
-
-        let localPlayerId = PlayerId(rawValue: preferences.playerId)!
-        let iAmOffererToThisPeer = shouldOffer(from: localPlayerId, to: peerId)
-
-        if !iAmOffererToThisPeer { // I am the ANSWERER for this peer
-            // If I am an answerer and still waiting for an offer, or in idle/initiating,
-            // receiving remote ICE should NOT change my overall connection phase for this peer yet.
-            // The phase should only advance to .answering or .exchangingNetworkInfo *after* I've processed their offer.
-            if player.connectionPhase == .waitingForOffer || player.connectionPhase == .idle || player.connectionPhase == .initiating {
-                 logger.logRTC("Answerer (for \(peerId.rawValue)) received remote ICE while in phase \(player.connectionPhase.rawValue). Storing ICE, but NOT changing phase to .exchangingNetworkInfo yet.")
-            } else if player.connectionPhase == .answering && player.connectionPhase != .exchangingNetworkInfo && player.connectionPhase != .connecting && player.connectionPhase != .connected {
-                // If I'm in .answering (meaning offer processed, answer being created/sent)
-                // then it's appropriate to move to .exchangingNetworkInfo.
-                // This transition might also be triggered by my *own* ICE generation callback.
-                 logger.logRTC("Answerer (for \(peerId.rawValue)) in .answering phase received remote ICE. Transitioning to .exchangingNetworkInfo.")
-                self.updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
-            }
-        } else { // I am the OFFERER for this peer
-            // If I'm offerer, sent offer, waiting for answer. Receiving their ICE means they are working on it.
-            // Transitioning to .exchangingNetworkInfo is reasonable.
-            // This might also be triggered by my *own* ICE generation callback.
-            if (player.connectionPhase == .offering || player.connectionPhase == .waitingForAnswer) &&
-               player.connectionPhase != .exchangingNetworkInfo && player.connectionPhase != .connecting && player.connectionPhase != .connected {
-                 logger.logRTC("Offerer (for \(peerId.rawValue)) in \(player.connectionPhase.rawValue) phase received remote ICE. Transitioning to .exchangingNetworkInfo.")
-                self.updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
-            }
+        guard isCurrentNegotiation(attemptId, with: peerId) else { return }
+        let phase = gameState.getPlayer(by: peerId).connectionPhase
+        if [.offering, .waitingForAnswer, .answering].contains(phase) {
+            updatePlayerConnectionPhase(playerId: peerId, phase: .exchangingNetworkInfo)
         }
-        // If already in .exchangingNetworkInfo, .connecting, .connected, no further phase change related to this is needed here.
 
-        P2PConnectionManager.shared.addIceCandidate(candidate, for: peerId) { error in
+        connectionManager.addIceCandidate(candidate, for: peerId) { error in
             if let error = error {
                 // Log the localized description of the error
                 logger.log("Error adding received ICE candidate from \(peerId): \(error.localizedDescription)")
@@ -846,73 +743,33 @@ extension GameManager {
             logger.debug("\(localPlayerId.rawValue) is designated offerer to \(peerId.rawValue). Creating an offer...")
             self.updatePlayerConnectionPhase(playerId: peerId, phase: .offering)
 
-            Task { [self] in
-                do {
-                    try await self.signalingManager.clearSignalingDocuments(between: localPlayerId, and: peerId)
-                } catch {
-                    logger.log("GM: Failed to clear signaling docs before offer to \(peerId.rawValue): \(error.localizedDescription)")
-                }
-                
-                connectionManager.createOffer(to: peerId) { [weak self] _, result in
-                    guard let self = self else { return }
-                    switch result {
-                    case .success(let sdp):
-                        Task {
-                            do {
-                                logger.logRTC("GM: Offerer \(localPlayerId.rawValue) SENDING NEW offer to rejoining/new peer \(peerId.rawValue).")
-                                try await self.signalingManager.sendOffer(
-                                    from: localPlayerId,
-                                    to: peerId,
-                                    sdp: sdp,
-                                    sessionId: PresenceManager.shared.currentSessionId,
-                                    attemptId: attemptId)
-                                self.updatePlayerConnectionPhase(playerId: peerId, phase: .waitingForAnswer)
-                                self.connectionManager.flushPendingIce(for: peerId)
-                            } catch {
-                                logger.log("GM: Error SENDING offer to \(peerId.rawValue) (rejoin attempt): \(error.localizedDescription)")
-                                self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
-                            }
+            connectionManager.createOffer(to: peerId) { [weak self] _, result in
+                Task { @MainActor in
+                    guard let self, self.isCurrentNegotiation(attemptId, with: peerId) else { return }
+                    do {
+                        try await self.signalingManager.sendOffer(
+                            from: localPlayerId, to: peerId, sdp: result.get(),
+                            sessionId: PresenceManager.shared.currentSessionId, attemptId: attemptId)
+                        guard self.isCurrentNegotiation(attemptId, with: peerId) else { return }
+                        if self.gameState.getPlayer(by: peerId).connectionPhase == .offering {
+                            self.updatePlayerConnectionPhase(playerId: peerId, phase: .waitingForAnswer)
                         }
-                    case .failure(let error):
-                        logger.log("GM: Failed to CREATE offer for \(peerId.rawValue) (rejoin attempt): \(error.localizedDescription)")
-                        self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
+                        self.connectionManager.localDescriptionPublished(for: peerId)
+                    } catch {
+                        self.failNegotiation(attemptId, with: peerId, error: error)
                     }
                 }
             }
-        } else { // I am ANSWERER to this peer
-                logger.debug("\(localPlayerId.rawValue) is designated answerer for \(peerId.rawValue). Will wait for offer via listener.")
-                self.updatePlayerConnectionPhase(playerId: peerId, phase: .waitingForOffer)
-                
-                // BUGFIX: Check if an offer is ALREADY in Firestore.
-                // Race condition: Signaling listener might have fired BEFORE Presence was updated (and rejected offer due to unknown session).
-                // Now that Presence is confirmed, we must check if an offer exists.
-                Task {
-                    let docId = signalingManager.documentName(from: peerId, to: localPlayerId)
-                    if let snapshot = try? await Firestore.firestore().collection("signaling").document(docId).getDocument(),
-                       snapshot.exists,
-                       let data = snapshot.data(),
-                       let offerSdp = data["offer"] as? String,
-                       let incomingSid = data["sessionId"] as? String,
-                       let attemptId = data["attemptId"] as? String {
-
-                        guard self.signalingManager.isSignalingDataFresh(data, docId: docId) else {
-                            return
-                        }
-                        
-                        // Re-validate session now that we are here (implied presence known)
-                        if let currentSid = PresenceManager.shared.getSessionId(for: peerId), currentSid == incomingSid {
-                            logger.logRTC("Race Condition Recovery: Found pending offer from \(peerId) after presence update.")
-                            let sdp = RTCSessionDescription(type: .offer, sdp: offerSdp)
-                            
-                            await MainActor.run {
-                                self.handleReceivedOffer(from: peerId, sdp: sdp, attemptId: attemptId)
-                            }
-                        }
-                    }
+        } else {
+            updatePlayerConnectionPhase(playerId: peerId, phase: .waitingForOffer)
+            // An offer and its ICE candidates may have arrived before presence.
+            Task {
+                await signalingManager.refreshIncomingSignals(from: peerId, to: localPlayerId) {
+                    self.gameState.getPlayer(by: peerId).connectionPhase == .waitingForOffer
                 }
             }
         }
-
+    }
 
     @MainActor
     private func startIceDisconnectionTimer(for peerId: PlayerId) {

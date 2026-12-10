@@ -19,14 +19,17 @@ class FirebaseSignalingManager {
     var onOfferReceived: ((_ fromId: PlayerId, _ sdp: RTCSessionDescription, _ attemptId: String) -> Void)?
     var onAnswerReceived: ((_ fromId: PlayerId, _ sdp: RTCSessionDescription, _ attemptId: String) -> Void)?
     var onRemoteIceCandidateReceived: ((_ fromId: PlayerId, _ candidate: RTCIceCandidate, _ attemptId: String) -> Void)?
+    var onRepairRequested: ((PlayerId, String, String?) -> Void)?
     
     private var listenerRegistrations: [ListenerRegistration] = []
+    private var listenerGeneration = UUID()
     private let db = Firestore.firestore()
     private let listenerStateQueue = DispatchQueue(label: "Whist.FirebaseSignalingManager.listener-state")
     private let iceSendQueue = DispatchQueue(label: "Whist.FirebaseSignalingManager.ice-send")
     private var lastProcessedOfferByDocId: [String: String] = [:]
     private var lastProcessedAnswerByDocId: [String: String] = [:]
     private var processedCandidatesByDocId: [String: Set<String>] = [:]
+    private var lastRepairByDocId: [String: String] = [:]
     private var pendingIceCandidateStringsByDocId: [String: [String]] = [:]
     private var iceFlushWorkItemsByDocId: [String: DispatchWorkItem] = [:]
     private let iceBatchDebounce: TimeInterval = 0.3
@@ -57,6 +60,7 @@ class FirebaseSignalingManager {
         let docId = documentName(from: senderId, to: receiverId)
         let offerData: [String: Any] = [
             "offer": sdp.sdp,
+            "iceCandidates": FieldValue.delete(),
             "sessionId": sessionId,
             "attemptId": attemptId,
             "updatedAt": FieldValue.serverTimestamp()
@@ -69,12 +73,29 @@ class FirebaseSignalingManager {
         let docId = documentName(from: senderId, to: receiverId)
         let answerData: [String: Any] = [
             "answer": sdp.sdp,
+            "iceCandidates": FieldValue.delete(),
             "sessionId": sessionId,
             "attemptId": attemptId,
             "updatedAt": FieldValue.serverTimestamp()
         ]
         logger.logRTC("Firebase [\(docId)]: Sending answer attempt=\(attemptId)")
         try await db.collection("signaling").document(docId).setData(answerData, merge: true)
+    }
+
+    func requestConnectionRepair(from sender: PlayerId, session: String, to peer: PlayerId, peerSession: String?) {
+        let docId = documentName(from: sender, to: peer)
+        var request: [String: Any] = [
+            "id": UUID().uuidString,
+            "senderSession": session,
+            "createdAt": Timestamp(date: Date())
+        ]
+        if let peerSession { request["recipientSession"] = peerSession }
+        // Merge this field independently from SDP and ICE so either operation can finish first.
+        db.collection("signaling").document(docId).setData(["repair": request], mergeFields: ["repair"]) { error in
+            if let error {
+                logger.log("Could not request connection repair with \(peer.rawValue): \(error.localizedDescription)")
+            }
+        }
     }
     
     func sendIceCandidate(from senderId: PlayerId, to receiverId: PlayerId, candidate: RTCIceCandidate, sessionId: String, attemptId: String) async throws {
@@ -105,22 +126,32 @@ class FirebaseSignalingManager {
         return (from: fromId, to: toId)
     }
     
-    func setupFirebaseListeners(localPlayerId: PlayerId) {
+    @MainActor
+    func setupFirebaseListeners(localPlayerId: PlayerId, resetState: Bool = true) {
         logger.logRTC(" Firebase Listeners: Setting up for \(localPlayerId.rawValue)")
-        
+
+        let generation = UUID()
+        listenerGeneration = generation
         listenerRegistrations.forEach { $0.remove() }
         listenerRegistrations.removeAll()
-        listenerStateQueue.sync {
-            lastProcessedOfferByDocId.removeAll()
-            lastProcessedAnswerByDocId.removeAll()
-            processedCandidatesByDocId.removeAll()
+        if resetState {
+            listenerStateQueue.sync {
+                lastProcessedOfferByDocId.removeAll()
+                lastProcessedAnswerByDocId.removeAll()
+                processedCandidatesByDocId.removeAll()
+                lastRepairByDocId.removeAll()
+            }
         }
 
         for peerId in PlayerId.allCases where peerId != localPlayerId {
             let docId = documentName(from: peerId, to: localPlayerId)
-            let listener = db.collection("signaling").document(docId).addSnapshotListener { [weak self] snapshot, error in
-                self?.handleIncomingDocumentSnapshot(snapshot, error: error, from: peerId, to: localPlayerId, docId: docId)
-            }
+            let listener = db.collection("signaling").document(docId)
+                .addSnapshotListener(includeMetadataChanges: true) { [weak self] snapshot, error in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.listenerGeneration == generation else { return }
+                        self.handleIncomingDocumentSnapshot(snapshot, error: error, from: peerId, docId: docId)
+                    }
+                }
             listenerRegistrations.append(listener)
         }
         
@@ -155,51 +186,21 @@ class FirebaseSignalingManager {
         }
     }
     
-    /// Deletes the signaling documents exchanged between two players in both directions.
-    func clearSignalingDocuments(between localPlayerId: PlayerId, and peerId: PlayerId) async throws {
-        let signalingRef = db.collection("signaling")
-        let docIds = [
-            documentName(from: localPlayerId, to: peerId),
-            documentName(from: peerId, to: localPlayerId)
-        ]
-        for docId in docIds {
-            logger.logRTC("Firebase: Deleting signaling document \(docId)")
-            try await signalingRef.document(docId).delete()
-        }
-        logger.logRTC("Firebase: Cleared signaling documents between \(localPlayerId.rawValue) and \(peerId.rawValue)")
+    @MainActor
+    func refreshIncomingSignals(from peerId: PlayerId, to localId: PlayerId,
+                                whileWaiting: () -> Bool) async {
+        let docId = documentName(from: peerId, to: localId)
+        guard let snapshot = try? await db.collection("signaling").document(docId).getDocument(source: .server),
+              whileWaiting() else { return }
+        handleIncomingDocumentSnapshot(snapshot, error: nil, from: peerId, docId: docId)
     }
 
-    func clearIncomingSignalingDocumentIfSessionMatches(from peerId: PlayerId, to localPlayerId: PlayerId, staleSessionId: String) async {
-        let docId = documentName(from: peerId, to: localPlayerId)
-        let docRef = db.collection("signaling").document(docId)
-
-        do {
-            _ = try await db.runTransaction { transaction, errorPointer -> Any? in
-                do {
-                    let snapshot = try transaction.getDocument(docRef)
-                    guard let data = snapshot.data(),
-                          let currentSessionId = data["sessionId"] as? String,
-                          currentSessionId == staleSessionId else {
-                        return nil
-                    }
-                    transaction.deleteDocument(docRef)
-                    return nil
-                } catch {
-                    errorPointer?.pointee = error as NSError
-                    return nil
-                }
-            }
-            logger.logRTC("Firebase [\(docId)]: Cleared stale incoming signaling document for sessionId=\(staleSessionId)")
-        } catch {
-            logger.log("Firebase [\(docId)]: Failed to clear stale incoming signaling document: \(error.localizedDescription)")
-        }
-    }
-    
     deinit {
         listenerRegistrations.forEach { $0.remove() }
     }
 
-    private func handleIncomingDocumentSnapshot(_ snapshot: DocumentSnapshot?, error: Error?, from fromId: PlayerId, to _: PlayerId, docId: String) {
+    @MainActor
+    private func handleIncomingDocumentSnapshot(_ snapshot: DocumentSnapshot?, error: Error?, from fromId: PlayerId, docId: String) {
         if let error {
             logger.log("Firebase listener error for \(docId): \(error.localizedDescription)")
             return
@@ -216,108 +217,57 @@ class FirebaseSignalingManager {
             return
         }
 
-        guard isSignalingDataFresh(data, docId: docId) else { return }
+        if !snapshot.metadata.isFromCache, let request = data["repair"] as? [String: Any],
+           let id = request["id"] as? String, let createdAt = request["createdAt"] as? Timestamp,
+           abs(createdAt.dateValue().timeIntervalSinceNow) < 90,
+           let senderSession = request["senderSession"] as? String,
+           lastRepairByDocId[docId] != id {
+            lastRepairByDocId[docId] = id
+            onRepairRequested?(fromId, senderSession, request["recipientSession"] as? String)
+        }
 
-        processOfferIfNeeded(from: fromId, docId: docId, data: data)
-        processAnswerIfNeeded(from: fromId, docId: docId, data: data)
-        processIceCandidatesIfNeeded(from: fromId, docId: docId, data: data)
+        guard isSignalingDataFresh(data, docId: docId),
+              let sessionId = data["sessionId"] as? String,
+              validateSession?(fromId, sessionId) ?? true,
+              let attemptId = data["attemptId"] as? String, !attemptId.isEmpty else { return }
+
+        if let offer = data["offer"] as? String,
+           markDescriptionReceived(attemptId, for: docId, isOffer: true) {
+            onOfferReceived?(fromId, RTCSessionDescription(type: .offer, sdp: offer), attemptId)
+        }
+        if let answer = data["answer"] as? String,
+           markDescriptionReceived(attemptId, for: docId, isOffer: false) {
+            onAnswerReceived?(fromId, RTCSessionDescription(type: .answer, sdp: answer), attemptId)
+        }
+        // Older clients can append candidates before publishing SDP. Process those
+        // only once the matching attempt is visible, after delivering the SDP.
+        for candidateString in data["iceCandidates"] as? [String] ?? [] {
+            guard let json = try? JSONDecoder().decode([String: String].self, from: Data(candidateString.utf8)),
+                  json["sid"] == sessionId, json["aid"] == attemptId,
+                  let sdp = json["sdp"], let mid = json["sdpMid"],
+                  let indexString = json["sdpMLineIndex"], let index = Int32(indexString),
+                  markCandidateReceived(candidateString, for: docId) else { continue }
+            onRemoteIceCandidateReceived?(fromId, RTCIceCandidate(sdp: sdp, sdpMLineIndex: index, sdpMid: mid), attemptId)
+        }
     }
 
-    private func processOfferIfNeeded(from fromId: PlayerId, docId: String, data: [String: Any]) {
-        guard let offerSdp = data["offer"] as? String else { return }
-        guard let incomingSessionId = data["sessionId"] as? String else {
-            logger.logRTC("Offer listener: missing sessionId for doc \(docId). Skipping.")
-            return
-        }
-        guard validateSession?(fromId, incomingSessionId) ?? true else {
-            logger.logRTC("Ignoring OFFER from \(fromId) due to Session ID mismatch or missing.")
-            return
-        }
-        guard let attemptId = data["attemptId"] as? String, !attemptId.isEmpty else {
-            logger.logRTC("Offer listener: missing attemptId for doc \(docId). Skipping.")
-            return
-        }
-
-        let shouldProcess = listenerStateQueue.sync { () -> Bool in
-            if lastProcessedOfferByDocId[docId] == offerSdp { return false }
-            lastProcessedOfferByDocId[docId] = offerSdp
+    private func markDescriptionReceived(_ attemptId: String, for docId: String, isOffer: Bool) -> Bool {
+        listenerStateQueue.sync {
+            if isOffer {
+                guard lastProcessedOfferByDocId[docId] != attemptId else { return false }
+                lastProcessedOfferByDocId[docId] = attemptId
+            } else {
+                guard lastProcessedAnswerByDocId[docId] != attemptId else { return false }
+                lastProcessedAnswerByDocId[docId] = attemptId
+            }
+            processedCandidatesByDocId.removeValue(forKey: docId)
             return true
         }
-        guard shouldProcess else { return }
-
-        logger.logRTC("✅ VALID Session OFFER received from \(fromId), attempt=\(attemptId).")
-        let remoteSdp = RTCSessionDescription(type: .offer, sdp: offerSdp)
-        onOfferReceived?(fromId, remoteSdp, attemptId)
     }
 
-    private func processAnswerIfNeeded(from fromId: PlayerId, docId: String, data: [String: Any]) {
-        guard let answerSdp = data["answer"] as? String else { return }
-        guard let incomingSessionId = data["sessionId"] as? String else {
-            logger.logRTC("Answer listener: missing sessionId for doc \(docId). Skipping.")
-            return
-        }
-        guard validateSession?(fromId, incomingSessionId) ?? true else {
-            return
-        }
-        guard let attemptId = data["attemptId"] as? String, !attemptId.isEmpty else {
-            logger.logRTC("Answer listener: missing attemptId for doc \(docId). Skipping.")
-            return
-        }
-
-        let shouldProcess = listenerStateQueue.sync { () -> Bool in
-            if lastProcessedAnswerByDocId[docId] == answerSdp { return false }
-            lastProcessedAnswerByDocId[docId] = answerSdp
-            return true
-        }
-        guard shouldProcess else { return }
-
-        logger.logRTC("✅ VALID Session ANSWER received from \(fromId), attempt=\(attemptId).")
-        let remoteSdp = RTCSessionDescription(type: .answer, sdp: answerSdp)
-        onAnswerReceived?(fromId, remoteSdp, attemptId)
-    }
-
-    private func processIceCandidatesIfNeeded(from fromId: PlayerId, docId: String, data: [String: Any]) {
-        guard let candidateStrings = data["iceCandidates"] as? [String], !candidateStrings.isEmpty else { return }
-
-        for candidateString in candidateStrings {
-            let shouldDecode = listenerStateQueue.sync { () -> Bool in
-                var processed = processedCandidatesByDocId[docId] ?? Set<String>()
-                if processed.contains(candidateString) {
-                    return false
-                }
-                processed.insert(candidateString)
-                processedCandidatesByDocId[docId] = processed
-                return true
-            }
-
-            guard shouldDecode else { continue }
-            guard let candidateData = candidateString.data(using: .utf8),
-                  let json = try? JSONDecoder().decode([String: String].self, from: candidateData) else {
-                continue
-            }
-
-            guard let incomingSid = json["sid"], !incomingSid.isEmpty else {
-                logger.logRTC("ICE listener: candidate missing sid for doc \(docId). Skipping candidate.")
-                continue
-            }
-            guard let attemptId = json["aid"], !attemptId.isEmpty else {
-                logger.logRTC("ICE listener: candidate missing aid for doc \(docId). Skipping candidate.")
-                continue
-            }
-            guard validateSession?(fromId, incomingSid) ?? true else {
-                continue
-            }
-
-            guard let sdp = json["sdp"],
-                  let sdpMid = json["sdpMid"],
-                  let idxStr = json["sdpMLineIndex"],
-                  let idx = Int32(idxStr) else {
-                continue
-            }
-
-            let candidate = RTCIceCandidate(sdp: sdp, sdpMLineIndex: idx, sdpMid: sdpMid)
-            logger.logRTC("Received ICE Candidate from \(fromId.rawValue), attempt=\(attemptId). Invoking onRemoteIceCandidateReceived callback.")
-            onRemoteIceCandidateReceived?(fromId, candidate, attemptId)
+    private func markCandidateReceived(_ candidate: String, for docId: String) -> Bool {
+        listenerStateQueue.sync {
+            processedCandidatesByDocId[docId, default: []].insert(candidate).inserted
         }
     }
 

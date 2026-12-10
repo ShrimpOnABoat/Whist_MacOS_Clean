@@ -90,6 +90,14 @@ struct WhistApp: App {
                 .environmentObject(preferences)
                 .environmentObject(gameManager)
         }
+
+        Window("Diagnostic réseau", id: "NetworkDiagnostic") {
+            NetworkDiagnosticView()
+                .environmentObject(gameManager)
+                .environmentObject(call)
+        }
+        .defaultSize(width: 630, height: 530)
+        .commandsRemoved()
         
         // Secondary window for ScoresView with an identifier.
         Window("Scores", id: "ScoresWindow") {
@@ -207,8 +215,12 @@ class Preferences: ObservableObject {
     @AppStorage("patternOpacity") var patternOpacity: Double = 0.5
     @AppStorage("patternScale") private var patternScaleStorage: Double = 0.5
     @AppStorage("enabledRandomColors") private var enabledRandomColorsData: Data?
-    // Per-sound volumes (0 = mute). Stored as JSON in UserDefaults.
-    @AppStorage("soundVolumes") private var soundVolumesData: Data?
+    private static let soundVolumesKey = "soundVolumes"
+    @Published private var soundVolumes: [String: Float] = {
+        guard let data = UserDefaults.standard.data(forKey: soundVolumesKey),
+              let volumes = try? JSONDecoder().decode([String: Float].self, from: data) else { return [:] }
+        return volumes
+    }()
     @AppStorage("autoPlayLastCard") var autoPlayLastCard: Bool = false
     #if DEBUG
     @Published var playerId: String = ""
@@ -244,40 +256,21 @@ class Preferences: ObservableObject {
         }
     }
 
-    // Default volumes come from SoundManager (stored by sound id)
-    var soundVolumes: [String: Float] {
-        get {
-            if let data = soundVolumesData,
-               let decoded = try? JSONDecoder().decode([String: Float].self, from: data) {
-                return decoded
-            }
-            // Initialize with defaults from SoundManager (stored by sound id)
-            var defaults: [String: Float] = [:]
-            for config in SoundManager.allSoundConfigs {
-                defaults[config.id] = config.defaultVolume
-            }
-            return defaults
-        }
-        set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                soundVolumesData = data
-            }
-        }
-    }
-
     func soundVolume(for name: String) -> Float {
         soundVolumes[name] ?? SoundManager.soundConfigsById[name]?.defaultVolume ?? 1.0
     }
 
     func setSoundVolume(_ volume: Float, for name: String) {
-        var current = soundVolumes
-        current[name] = max(0.0, min(1.0, volume))
-        soundVolumes = current
+        soundVolumes[name] = max(0, min(1, volume))
+        if let data = try? JSONEncoder().encode(soundVolumes) {
+            UserDefaults.standard.set(data, forKey: Self.soundVolumesKey)
+        }
     }
 }
 
 struct PreferencesView: View {
     @EnvironmentObject var preferences: Preferences
+    @EnvironmentObject var gameManager: GameManager
     
     var body: some View {
         TabView {
@@ -360,10 +353,18 @@ struct PreferencesView: View {
                                         in: 0...1
                                     )
 
-                                    Text("\(Int(preferences.soundVolume(for: config.id) * 100))%")
+                                    Text("\(Int((preferences.soundVolume(for: config.id) * 100).rounded()))%")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                         .frame(width: 44, alignment: .trailing)
+
+                                    Button {
+                                        gameManager.playSound(named: config.id, preview: true)
+                                    } label: {
+                                        Image(systemName: "play.fill")
+                                    }
+                                    .accessibilityLabel("Écouter \(config.label)")
+                                    .help("Écouter à ce volume")
                                 }
                             }
                         }
@@ -420,15 +421,20 @@ struct PreferencesView: View {
 }
 
 struct NetworkMenuCommands: Commands {
-    let gameManager: GameManager
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var gameManager: GameManager
 
     var body: some Commands {
         CommandMenu("Network") {
-            Button("Rattraper les actions manquées") {
-                gameManager.resetStateAndRestoreGame()
+            Button("Lancer un diagnostic…") {
+                openWindow(id: "NetworkDiagnostic")
             }
+            Button(gameManager.isRepairingNetwork ? "Réparation en cours…" : "Réparer la connexion") {
+                Task { await gameManager.repairNetwork() }
+            }
+            .disabled(!gameManager.networkingStarted || gameManager.isRepairingNetwork)
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .help("Relit les gameActions pour resynchroniser la partie en cours.")
+            .help("Vérifie les actions manquées et relance les connexions de jeu en difficulté.")
         }
     }
 }

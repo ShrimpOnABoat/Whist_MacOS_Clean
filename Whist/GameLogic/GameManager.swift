@@ -54,8 +54,10 @@ class GameManager: ObservableObject {
     // MARK: - WebRTC Signaling Dependencies
     let connectionManager: P2PConnectionManager
     let signalingManager: FirebaseSignalingManager
+    @Published var isRepairingNetwork = false
+    @Published var networkRepairMessage: String?
     var networkingStartupTask: Task<Void, Never>?
-    var networkingStarted: Bool = false {
+    @Published var networkingStarted: Bool = false {
         didSet { updateActionSequenceObservation() }
     }
     var connectionAttemptTimers: [PlayerId: Timer] = [:]
@@ -86,11 +88,14 @@ class GameManager: ObservableObject {
     }
     let actionStore: GameActionStore
     var actionSequenceObservation: GameActionObservation?
+    var actionSequenceObservationID = UUID()
     var actionObservationRetry: DispatchWorkItem?
+    var actionRecoveryWatchdog: Task<Void, Never>?
     var latestServerActionSequence = 0
     var catchUpInProgress = false
     var catchUpRequested = false
     var catchUpRetryCount = 0
+    var lastRecoveredActionByPeer: [PlayerId: Date] = [:]
     var actionSyncGeneration = UUID()
     var localActionCommitsInFlight = 0
     @Published var isRestoring = false {

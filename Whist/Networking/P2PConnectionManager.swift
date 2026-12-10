@@ -19,6 +19,7 @@ class P2PConnectionManager: NSObject {
     private var earlyRemoteCandidates: [PlayerId: [RTCIceCandidate]] = [:]
     private var messageQueues: [PlayerId: [String]] = [:]
     private var pendingLocalIceCandidates: [PlayerId: [RTCIceCandidate]] = [:]
+    private var publishedLocalDescriptions: Set<PlayerId> = []
     #if DEBUG
     var simulatesNetworkLag = false
     private var debugNextSendDeadlineNs: [PlayerId: UInt64] = [:]
@@ -29,9 +30,9 @@ class P2PConnectionManager: NSObject {
     var onMessageReceived: ((PlayerId, String) -> Void)?
     var onConnectionEstablished: ((PlayerId) -> Void)?
     var onIceCandidateGenerated: ((PlayerId, RTCIceCandidate) -> Void)?
-    var onIceConnectionStateChanged: ((_ peerId: PlayerId, _ newState: RTCIceConnectionState) -> Void)?
+    var onIceConnectionStateChanged: (@MainActor (_ peerId: PlayerId, _ newState: RTCIceConnectionState) -> Void)?
     var onSignalingStateChanged: ((_ peerId: PlayerId, _ newState: RTCSignalingState) -> Void)?
-    var onError: ((PlayerId, Error) -> Void)?
+    var onError: (@MainActor (PlayerId, Error) -> Void)?
 
     enum Secrets {
         static var username: String {
@@ -59,7 +60,9 @@ class P2PConnectionManager: NSObject {
         return RTCPeerConnectionFactory(encoderFactory: encoderFactory, decoderFactory: decoderFactory)
     }()
 
-    private lazy var config: RTCConfiguration = {
+    private lazy var config = Self.makeRTCConfiguration()
+
+    static func makeRTCConfiguration() -> RTCConfiguration {
         let config = RTCConfiguration()
         config.iceServers = [
             RTCIceServer(urlStrings: ["stun:stun.relay.metered.ca:80"]),
@@ -87,7 +90,7 @@ class P2PConnectionManager: NSObject {
         config.sdpSemantics = .unifiedPlan
         config.iceTransportPolicy = .all
         return config
-    }()
+    }
 
     private let constraints = RTCMediaConstraints(
         mandatoryConstraints: nil,
@@ -146,6 +149,7 @@ class P2PConnectionManager: NSObject {
             remoteCandidatesAwaitingDescription.removeAll()
             earlyRemoteCandidates.removeAll()
             pendingLocalIceCandidates.removeAll()
+            publishedLocalDescriptions.removeAll()
             messageQueues.removeAll()
             #if DEBUG
             debugNextSendDeadlineNs.removeAll()
@@ -204,10 +208,7 @@ class P2PConnectionManager: NSObject {
 
         // Ensure remote description is set before creating answer (moved from original setRemoteDescription logic for clarity)
          connection.setRemoteDescription(remoteSDP) { [weak self] error in
-             guard let strongSelf = self else {
-                 logger.log("P2PCM: createAnswer: setRemoteDescription completion - self is nil for \(peerId.rawValue)")
-                 return
-             }
+             guard let strongSelf = self, strongSelf.existingPeerConnection(for: peerId) === connection else { return }
              if let error = error {
                  logger.log("P2PCM: createAnswer: FAILED setting remote description (offer) for \(peerId.rawValue): \(error.localizedDescription)")
                  completion(peerId, .failure(error))
@@ -253,7 +254,7 @@ class P2PConnectionManager: NSObject {
         let pc = existingPeerConnection(for: peerId) ?? makePeerConnection(for: peerId)
 
         pc.setRemoteDescription(sdp) { [weak self] error in
-            guard let self = self else { return }
+            guard let self, self.existingPeerConnection(for: peerId) === pc else { return }
 
             if let error = error {
                  logger.log("Error setting remote description for \(peerId): \(error)")
@@ -295,13 +296,15 @@ class P2PConnectionManager: NSObject {
         }
     }
 
-     func flushPendingIce(for peerId: PlayerId) {
-         let pending = stateQueue.sync { pendingLocalIceCandidates.removeValue(forKey: peerId) ?? [] }
-         guard !pending.isEmpty else { return }
-         logger.logRTC("Flushing \(pending.count) pending *local* ICE candidates for \(peerId).")
-         for candidate in pending {
-             onIceCandidateGenerated?(peerId, candidate)
-         }
+    @MainActor
+    func localDescriptionPublished(for peerId: PlayerId) {
+        let pending = stateQueue.sync {
+            publishedLocalDescriptions.insert(peerId)
+            return pendingLocalIceCandidates.removeValue(forKey: peerId) ?? []
+        }
+        for candidate in pending {
+            onIceCandidateGenerated?(peerId, candidate)
+        }
     }
 
     func sendMessage(_ message: String) -> Bool {
@@ -394,6 +397,33 @@ class P2PConnectionManager: NSObject {
         stateQueue.sync { peerIdByConnectionId[ObjectIdentifier(peerConnection)] }
     }
 
+    private func peerId(for channel: RTCDataChannel) -> PlayerId? {
+        stateQueue.sync {
+            incomingDataChannelsMap[channel] ?? outgoingDataChannels.first { $0.value === channel }?.key
+        }
+    }
+
+    func hasOpenDataChannels(with peerId: PlayerId) -> Bool {
+        let status = dataChannelStatus(with: peerId)
+        return status.outgoing == .open && status.incoming == .open
+    }
+
+    func dataChannelStatus(with peerId: PlayerId) -> (outgoing: RTCDataChannelState?, incoming: RTCDataChannelState?) {
+        let (outgoing, incoming) = stateQueue.sync {
+            (outgoingDataChannels[peerId], incomingDataChannelsMap.filter { $0.value == peerId }.map(\.key))
+        }
+        let incomingStates = incoming.map(\.readyState)
+        return (outgoing?.readyState, incomingStates.first { $0 == .open } ?? incomingStates.first)
+    }
+
+    @MainActor
+    private func dataChannelOpened(_ channel: RTCDataChannel) {
+        guard let peerId = peerId(for: channel) else { return }
+        flushMessageQueue(for: peerId)
+        guard hasOpenDataChannels(with: peerId) else { return }
+        onConnectionEstablished?(peerId)
+    }
+
     private func applyBufferedRemoteCandidates(for peerId: PlayerId, on pc: RTCPeerConnection) {
         let candidates = stateQueue.sync {
             let early = earlyRemoteCandidates.removeValue(forKey: peerId) ?? []
@@ -437,33 +467,20 @@ extension P2PConnectionManager: RTCPeerConnectionDelegate {
     }
     
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
-        logger.logRTC("ICE connection state changed for PC (\(peerConnection.description)) to: \(newState.rawValue)")
-        
-        if let peerId = peerId(for: peerConnection) {
-            logger.logRTC("P2P Delegate: Matched PC to peerId: \(peerId.rawValue)")
-            onIceConnectionStateChanged?(peerId, newState)
-
-            switch newState {
-            case .connected, .completed:
-                logger.logRTC("ICE connection for peer \(peerId.rawValue) is now \(newState.rawValue).")
-            case .failed, .closed:
-                logger.logRTC("ICE connection for peer \(peerId.rawValue) FAILED or CLOSED (state: \(newState.rawValue)). Calling onError.")
-                let error = NSError(domain: "P2PConnectionManager", code: 1004, userInfo: [NSLocalizedDescriptionKey: "ICE connection state for \(peerId.rawValue): \(newState.rawValue)"])
+        Task { @MainActor in
+            guard let peerId = peerId(for: peerConnection),
+                  peerConnection.iceConnectionState == newState else { return }
+            logger.logRTC("ICE state for \(peerId.rawValue) changed to \(newState.rawValue)")
+            if newState == .failed || newState == .closed {
+                let error = NSError(domain: "P2PConnectionManager", code: 1004,
+                                    userInfo: [NSLocalizedDescriptionKey: "ICE connection lost"])
                 onError?(peerId, error)
-            case .disconnected:
-                logger.logRTC("ICE connection for peer \(peerId.rawValue) is DISCONNECTED. GameManager will attempt recovery.")
-            case .checking:
-                logger.logRTC("ICE connection for peer \(peerId.rawValue) is CHECKING.")
-            case .new:
-                 logger.logRTC("ICE connection for peer \(peerId.rawValue) is NEW.")
-            default:
-                logger.logRTC("ICE connection for peer \(peerId.rawValue) changed to UNKNOWN state: \(newState.rawValue).")
+            } else {
+                onIceConnectionStateChanged?(peerId, newState)
             }
-        } else {
-            logger.logRTC("ICE state changed, but couldn't find peerId for this peerConnection.")
         }
     }
-    
+
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
         logger.logRTC("ICE gathering state changed: \(newState.rawValue)")
     }
@@ -478,16 +495,14 @@ extension P2PConnectionManager: RTCPeerConnectionDelegate {
         }
          logger.logRTC(" P2P Delegate: Found peerId: \(peerId.rawValue)")
 
-        if onIceCandidateGenerated != nil {
-             logger.logRTC(" P2P Delegate: onIceCandidateGenerated callback IS set. Calling it now for \(peerId.rawValue).")
-            Task { @MainActor in
-                onIceCandidateGenerated?(peerId, candidate)
+        Task { @MainActor in
+            guard self.peerId(for: peerConnection) == peerId else { return }
+            let ready = stateQueue.sync {
+                if publishedLocalDescriptions.contains(peerId) { return true }
+                pendingLocalIceCandidates[peerId, default: []].append(candidate)
+                return false
             }
-        } else {
-             stateQueue.sync {
-                 pendingLocalIceCandidates[peerId, default: []].append(candidate)
-             }
-             logger.log(" P2P Delegate: onIceCandidateGenerated callback is NIL. Buffering local ICE.")
+            if ready { onIceCandidateGenerated?(peerId, candidate) }
         }
     }
     
@@ -497,24 +512,14 @@ extension P2PConnectionManager: RTCPeerConnectionDelegate {
     
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
         logger.logRTC("Data channel opened with label: \(dataChannel.label)")
+        let registered = stateQueue.sync {
+            guard let peerId = peerIdByConnectionId[ObjectIdentifier(peerConnection)] else { return false }
+            incomingDataChannelsMap[dataChannel] = peerId
+            return true
+        }
+        guard registered else { return }
         dataChannel.delegate = self
-        if let peerId = peerId(for: peerConnection) {
-            stateQueue.sync {
-                incomingDataChannelsMap[dataChannel] = peerId
-            }
-            Task { @MainActor in
-                onConnectionEstablished?(peerId)
-            }
-        }
-        
-        let connections = stateQueue.sync { peerConnections }
-        let outgoingChannels = stateQueue.sync { outgoingDataChannels }
-        for peerConnection in connections {
-            logger.logRTC("🍐 Peer \(peerConnection.key) connected to \(peerConnection.value)")
-        }
-        for dataChannel in outgoingChannels {
-            logger.logRTC("🏁 Peer \(dataChannel.key) connected to \(dataChannel.value)")
-        }
+        Task { @MainActor in dataChannelOpened(dataChannel) }
     }
 }
 
@@ -524,20 +529,14 @@ extension P2PConnectionManager: RTCDataChannelDelegate {
 
         switch dataChannel.readyState {
         case .open:
-            logger.logRTC("Data channel is open and ready to use")
-            if let peerId = stateQueue.sync(execute: { incomingDataChannelsMap[dataChannel] }) {
-                Task { @MainActor in
-                    onConnectionEstablished?(peerId)
-                    flushMessageQueue(for: peerId)
-                }
-            } else if let peerId = stateQueue.sync(execute: { outgoingDataChannels.first(where: { $0.value === dataChannel })?.key }) {
-                Task { @MainActor in
-                    onConnectionEstablished?(peerId)
-                    flushMessageQueue(for: peerId)
-                }
-            }
+            Task { @MainActor in dataChannelOpened(dataChannel) }
         case .closed:
-            logger.logRTC("Data channel closed")
+            Task { @MainActor in
+                guard let peerId = peerId(for: dataChannel) else { return }
+                let error = NSError(domain: "P2PConnectionManager", code: 1005,
+                                    userInfo: [NSLocalizedDescriptionKey: "Game data channel closed"])
+                onError?(peerId, error)
+            }
         case .connecting:
             logger.logRTC("Data channel connecting")
         case .closing:
@@ -585,6 +584,7 @@ extension P2PConnectionManager: RTCDataChannelDelegate {
             remoteCandidatesAwaitingDescription.removeValue(forKey: peerId)
             earlyRemoteCandidates.removeValue(forKey: peerId)
             pendingLocalIceCandidates.removeValue(forKey: peerId)
+            publishedLocalDescriptions.remove(peerId)
             messageQueues.removeValue(forKey: peerId)
             #if DEBUG
             debugNextSendDeadlineNs.removeValue(forKey: peerId)

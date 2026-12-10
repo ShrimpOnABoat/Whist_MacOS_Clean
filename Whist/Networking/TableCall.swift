@@ -14,7 +14,6 @@ final class TableCall: ObservableObject {
     @Published private(set) var activeSpeakers: Set<PlayerId> = []
 
     private(set) var localVideo: RTCVideoTrack?
-    private var localAudio: RTCAudioTrack?
     private var identity: PlayerId?
     private var session: UUID?
     private var remotes: [PlayerId: TableCallPresence] = [:]
@@ -33,6 +32,14 @@ final class TableCall: ObservableObject {
     }()
     private lazy var videoSource = factory.videoSource()
     private lazy var camera = TableCamera(source: videoSource)
+    private lazy var localAudio: RTCAudioTrack = {
+        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: [
+            "googEchoCancellation": "true",
+            "googNoiseSuppression": "true",
+            "googAutoGainControl": "true"
+        ])
+        return factory.audioTrack(with: factory.audioSource(with: constraints), trackId: "whist-microphone")
+    }()
 
     var systemMicrophoneName: String {
         AVCaptureDevice.default(for: .audio)?.localizedName ?? "Microphone du système"
@@ -166,6 +173,28 @@ final class TableCall: ObservableObject {
         return peer.video
     }
 
+    func diagnosticSample(for id: PlayerId) async -> CallPeerDiagnosticSample {
+        let presence = remotes[id]
+        let peer = peers[id]
+        let state = peer?.connection.connectionState
+        let playback = peer?.playbackEnabled
+        let videoAvailable = video(for: id, local: false) != nil
+        let stats: CallMediaStatistics?
+        if let peer {
+            stats = await withCheckedContinuation { continuation in
+                peer.connection.statistics { report in
+                    continuation.resume(returning: CallMediaStatistics(report))
+                }
+            }
+        } else {
+            stats = nil
+        }
+        return CallPeerDiagnosticSample(
+            attempt: peer?.attempt, state: state, remotePresence: presence,
+            retryScheduled: peers[id] == nil && retryAfter[id] != nil,
+            playbackEnabled: playback, videoAvailable: videoAvailable, statistics: stats)
+    }
+
     private static func authorize(_ type: AVMediaType) async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: type) {
         case .authorized: return true
@@ -229,14 +258,6 @@ final class TableCall: ObservableObject {
 
     private func updateAudio(for peer: TableCallPeer, id: PlayerId) {
         let play = sharedAudioWith == nil && remotes[id]?.sharedAudioWith != identity
-        if play, microphoneEnabled, localAudio == nil {
-            let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: [
-                "googEchoCancellation": "true",
-                "googNoiseSuppression": "true",
-                "googAutoGainControl": "true"
-            ])
-            localAudio = factory.audioTrack(with: factory.audioSource(with: constraints), trackId: "whist-microphone")
-        }
         peer.setAudio(track: play && microphoneEnabled ? localAudio : nil, playback: play)
     }
 
@@ -310,7 +331,9 @@ final class TableCall: ObservableObject {
     }
 
     private func makePeer(_ id: PlayerId, attempt: UUID) -> TableCallPeer? {
-        guard let peer = TableCallPeer(attempt: attempt, factory: factory, video: videoTrack()) else { return nil }
+        guard let peer = TableCallPeer(attempt: attempt, factory: factory, audio: localAudio, video: videoTrack()) else {
+            return nil
+        }
         peers.removeValue(forKey: id)?.close()
         peers[id] = peer
         updateAudio(for: peer, id: id)
@@ -344,11 +367,12 @@ final class TableCall: ObservableObject {
             return "L’audio de \(host.displayName) est indisponible."
         }
         if retryAfter.keys.contains(where: { peers[$0]?.connected != true }) {
-            return "Connexion directe à l’appel indisponible. Nouvelle tentative…"
+            return "Une connexion à l’appel a été interrompue. Nouvelle tentative…"
         }
         if isJoined && remotes.isEmpty { return "En attente des autres joueurs dans l’appel…" }
-        if !remotes.isEmpty && !peers.values.contains(where: \.connected) {
-            return "Connexion à l’appel…"
+        let connecting = remotes.keys.filter { peers[$0]?.connected != true }.sorted { $0.rawValue < $1.rawValue }
+        if !connecting.isEmpty {
+            return "Connexion à l’appel avec \(connecting.map(\.displayName).joined(separator: ", "))…"
         }
         return nil
     }
@@ -362,9 +386,10 @@ final class TableCall: ObservableObject {
                 continue
             }
             if let peer = peers[id] {
+                peer.flushLocalCandidates()
                 if peer.connected {
                     updateSpeaking(peer, id: id)
-                } else if now.timeIntervalSince(peer.created) > 16 {
+                } else if let unavailable = peer.unavailableSince, now.timeIntervalSince(unavailable) > 25 {
                     fail(peer, id: id)
                 }
             }

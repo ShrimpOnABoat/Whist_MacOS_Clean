@@ -80,37 +80,18 @@ class SoundManager: NSObject, AVAudioPlayerDelegate {
 
     /// Play a preloaded sound. Uses default volume if volume parameter is nil.
     func playSound(named baseName: String, volume: Float? = nil) {
-        let defaultVol = Self.soundConfigsById[baseName]?.defaultVolume ?? 1.0
-        let chosenVol = volume ?? defaultVol
-        guard chosenVol > 0 else { return }
-
-        guard let player = audioPlayers[baseName] else {
-            logger.audio("Sound '\(baseName)' was not preloaded. Attempting to load now...")
-            if let config = Self.soundConfigsById[baseName] {
-                preloadSound(baseName: baseName, fullFileName: config.fileName)
-                if let newlyLoadedPlayer = audioPlayers[baseName] {
-                    let finalVolume = volume ?? config.defaultVolume
-                    playLoadedSound(player: newlyLoadedPlayer, volume: finalVolume, baseName: baseName)
-                } else {
-                    logger.audio("Failed to load and play sound '\(baseName)' on the fly.")
-                }
-            } else {
-                logger.audio("Could not find config info for '\(baseName)' to load on the fly.")
-            }
+        let config = Self.soundConfigsById[baseName]
+        let level = max(0, min(1, volume ?? config?.defaultVolume ?? 1))
+        if level == 0 {
+            audioPlayers[baseName]?.stop()
             return
         }
-
-        let finalVolume = volume ?? Self.soundConfigsById[baseName]?.defaultVolume ?? 1.0
-        playLoadedSound(player: player, volume: finalVolume, baseName: baseName)
-    }
-
-    private func playLoadedSound(player: AVAudioPlayer, volume: Float, baseName: String) {
-        if player.isPlaying {
-            player.stop()
-            player.currentTime = 0
+        if audioPlayers[baseName] == nil, let config {
+            preloadSound(baseName: baseName, fullFileName: config.fileName)
         }
-
-        player.volume = max(0.0, min(1.0, volume))
+        guard let player = audioPlayers[baseName] else { return }
+        player.currentTime = 0
+        player.volume = level
         player.play()
     }
 
@@ -142,23 +123,8 @@ class SoundManager: NSObject, AVAudioPlayerDelegate {
 }
 
 extension GameManager {
-    func playSound(named filename: String) {
-        #if DEBUG
-        guard let localPlayer = gameState.localPlayer else {
-            logger.fatalErrorAndLog("Error: Local player is not defined.")
-        }
-        guard localPlayer.id == .toto else { return }
-        #endif
-        // Use per-sound volume from Preferences (0 = mute)
-        let baseVolume = preferences.soundVolume(for: filename)
-        guard baseVolume > 0 else { return }
-
-        if filename != "pouet" {
-            soundManager.playSound(named: filename, volume: baseVolume)
-        } else {
-            // Keep the slow/fast variant while still respecting the user's base volume
-            let multiplier: Float = amSlowPoke ? 1.0 : 0.3
-            soundManager.playSound(named: "pouet", volume: baseVolume * multiplier)
-        }
+    func playSound(named name: String, preview: Bool = false) {
+        let multiplier: Float = name == "pouet" && !preview && !amSlowPoke ? 0.3 : 1
+        soundManager.playSound(named: name, volume: preferences.soundVolume(for: name) * multiplier)
     }
 }
