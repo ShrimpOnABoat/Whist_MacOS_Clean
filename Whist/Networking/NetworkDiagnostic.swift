@@ -21,22 +21,7 @@ struct CallMediaStatistics {
 
     init(_ report: RTCStatisticsReport) {
         let statistics = report.statistics
-        let selectedPair = statistics.values.lazy.compactMap { stat -> RTCStatistics? in
-            guard stat.type == "transport", let id = stat.values["selectedCandidatePairId"] as? String else { return nil }
-            return statistics[id]
-        }.first
-        if let pair = selectedPair,
-           let local = pair.values["localCandidateId"] as? String,
-           let remote = pair.values["remoteCandidateId"] as? String,
-           let localType = statistics[local]?.values["candidateType"] as? String,
-           let remoteType = statistics[remote]?.values["candidateType"] as? String,
-           ["host", "srflx", "prflx", "relay"].contains(localType),
-           ["host", "srflx", "prflx", "relay"].contains(remoteType) {
-            let name = localType == "relay" || remoteType == "relay" ? "relais TURN" : "directe"
-            route = "\(name) (\(localType) → \(remoteType))"
-        } else {
-            route = nil
-        }
+        route = report.selectedICERoute
 
         func counter(_ key: String, direction: String, media: String) -> Int64? {
             let values = statistics.values.compactMap { stat -> Int64? in
@@ -52,6 +37,24 @@ struct CallMediaStatistics {
         videoReceived = counter("packetsReceived", direction: "inbound-rtp", media: "video")
         videoSent = counter("packetsSent", direction: "outbound-rtp", media: "video")
         videoDecoded = counter("framesDecoded", direction: "inbound-rtp", media: "video")
+    }
+}
+
+private extension RTCStatisticsReport {
+    var selectedICERoute: String? {
+        let selectedPair = statistics.values.lazy.compactMap { stat -> RTCStatistics? in
+            guard stat.type == "transport", let id = stat.values["selectedCandidatePairId"] as? String else { return nil }
+            return self.statistics[id]
+        }.first
+        guard let pair = selectedPair,
+              let local = pair.values["localCandidateId"] as? String,
+              let remote = pair.values["remoteCandidateId"] as? String,
+              let localType = statistics[local]?.values["candidateType"] as? String,
+              let remoteType = statistics[remote]?.values["candidateType"] as? String,
+              ["host", "srflx", "prflx", "relay"].contains(localType),
+              ["host", "srflx", "prflx", "relay"].contains(remoteType) else { return nil }
+        let name = localType == "relay" || remoteType == "relay" ? "relais TURN" : "directe"
+        return "\(name) (\(localType) → \(remoteType))"
     }
 }
 
@@ -93,8 +96,10 @@ enum NetworkDiagnostic {
                 + " · Restauration : \(yesNo(game.isRestoring))",
             "Présence Firebase : connexion \(yesNo(presence.isConnectedToServer)) · statut en ligne publié \(yesNo(presence.publishedOnline))",
             "",
-            "Appel local : \(yesNo(call.isJoined)) · Microphone : \(yesNo(call.microphoneEnabled)) · Caméra : \(yesNo(call.cameraEnabled))"
+            "Appel local : \(yesNo(call.isJoined)) · Microphone : \(yesNo(call.microphoneEnabled))"
+                + " · Caméra demandée : \(yesNo(call.cameraEnabled)) · Vidéo locale prête : \(yesNo(call.localVideo?.isEnabled == true))"
         ]
+        if let notice = call.notice { lines.append(notice) }
         if let host = call.sharedAudioWith {
             lines.append("Audio partagé par \(host.displayName)")
         }
@@ -108,15 +113,20 @@ enum NetworkDiagnostic {
             try Task.checkCancellation()
             let player = game.gameState.getPlayer(by: id)
             let channels = game.connectionManager.dataChannelStatus(with: id)
-            let sample = await call.diagnosticSample(for: id)
+            let connection = game.connectionManager.gameConnection(for: id)
             lines += [
                 "",
                 "Avec \(id.displayName)",
                 "Présence en ligne : \(yesNo(player.firebasePresenceOnline)) · Jeu : \(player.connectionPhase.rawValue)",
                 "Canaux de jeu entrée / sortie : \(channelState(channels.incoming)) / \(channelState(channels.outgoing))",
-                "Appel : \(callState(sample.state)) · Présence dans l’appel : \(yesNo(sample.remotePresence != nil))"
-                    + " · Nouvelle tentative prévue : \(yesNo(sample.retryScheduled))"
+                "Nouvelle tentative de jeu prévue : \(yesNo(game.p2pReconnectTasks[id] != nil))"
             ]
+            if let connection {
+                lines += await gameTransportLines(connection)
+            }
+            let sample = await call.diagnosticSample(for: id)
+            lines.append("Appel : \(callState(sample.state)) · Présence dans l’appel : \(yesNo(sample.remotePresence != nil))"
+                         + " · Nouvelle tentative d’appel prévue : \(yesNo(sample.retryScheduled))")
             if let remote = sample.remotePresence {
                 lines.append("Microphone distant annoncé : \(yesNo(remote.microphone)) · Caméra distante annoncée : \(yesNo(remote.camera))")
                 if let host = remote.sharedAudioWith {
@@ -140,6 +150,24 @@ enum NetworkDiagnostic {
         return lines.joined(separator: "\n")
     }
 
+    private static func gameTransportLines(_ connection: RTCPeerConnection) async -> [String] {
+        let ice = iceState(connection.iceConnectionState)
+        let transport = callState(connection.connectionState)
+        let relayOnly = connection.configuration.iceTransportPolicy == .relay
+        let gatheringDone = connection.iceGatheringState == .complete
+        let report = await withCheckedContinuation { continuation in
+            connection.statistics { continuation.resume(returning: $0) }
+        }
+        let relays = report.statistics.values.filter { $0.values["candidateType"] as? String == "relay" }
+        let localRelays = relays.filter { $0.type == "local-candidate" }.count
+        let remoteRelays = relays.filter { $0.type == "remote-candidate" }.count
+        return [
+            "Transport de jeu : \(transport) · ICE : \(ice) · Relais uniquement : \(yesNo(relayOnly))",
+            "Route de jeu : \(report.selectedICERoute ?? "indéterminée") · Collecte ICE terminée : \(yesNo(gatheringDone))"
+                + " · Candidats TURN locaux / distants : \(localRelays) / \(remoteRelays)"
+        ]
+    }
+
     private static func count(_ value: Int64?, since previous: Int64?) -> String {
         guard let value else { return "indisponible" }
         if let previous, value >= previous { return "+\(value - previous) (total \(value))" }
@@ -155,6 +183,19 @@ enum NetworkDiagnostic {
         case .closing: return "fermeture"
         case .closed: return "fermé"
         case nil: return "absent"
+        @unknown default: return "indéterminé"
+        }
+    }
+
+    private static func iceState(_ state: RTCIceConnectionState) -> String {
+        switch state {
+        case .new: return "initialisation"
+        case .checking: return "vérification"
+        case .connected, .completed: return "connecté"
+        case .disconnected: return "interrompu"
+        case .failed: return "échec"
+        case .closed: return "fermé"
+        case .count: return "indéterminé"
         @unknown default: return "indéterminé"
         }
     }

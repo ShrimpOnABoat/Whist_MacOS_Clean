@@ -65,7 +65,8 @@ extension GameManager {
     }
 
     @MainActor
-    func scheduleReconnectAttempt(for peerId: PlayerId, reason: String, fallbackPhase: P2PConnectionPhase) {
+    func scheduleReconnectAttempt(for peerId: PlayerId, reason: String, fallbackPhase: P2PConnectionPhase,
+                                  relayOnly: Bool = false) {
         guard let player = gameState.players.first(where: { $0.id == peerId }), player.firebasePresenceOnline else {
             logger.logRTC("GM: \(reason) - Peer \(peerId.rawValue) is offline. Skipping reconnect.")
             updatePlayerConnectionPhase(playerId: peerId, phase: fallbackPhase)
@@ -85,15 +86,13 @@ extension GameManager {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 self.p2pReconnectTasks.removeValue(forKey: peerId)
-                await MainActor.run {
-                    guard self.gameState.getPlayer(by: peerId).connectionPhase != .connected else { return }
-                    guard self.gameState.getPlayer(by: peerId).firebasePresenceOnline else {
-                        logger.logRTC("GM: \(reason) - Peer \(peerId.rawValue) went offline before retry.")
-                        self.updatePlayerConnectionPhase(playerId: peerId, phase: fallbackPhase)
-                        return
-                    }
-                    self.attemptP2PConnection(with: peerId, reason: reason)
+                guard self.gameState.getPlayer(by: peerId).connectionPhase != .connected else { return }
+                guard self.gameState.getPlayer(by: peerId).firebasePresenceOnline else {
+                    logger.logRTC("GM: \(reason) - Peer \(peerId.rawValue) went offline before retry.")
+                    self.updatePlayerConnectionPhase(playerId: peerId, phase: fallbackPhase)
+                    return
                 }
+                self.attemptP2PConnection(with: peerId, reason: reason, relayOnly: relayOnly)
             } catch {
                 logger.log("GM: \(reason) - Retry sleep interrupted for \(peerId.rawValue).")
             }
@@ -315,7 +314,8 @@ extension GameManager {
         guard shouldOffer(from: localId, to: peerId) else { return }
         resetReconnectRetries(for: peerId)
         if gameState.getPlayer(by: peerId).firebasePresenceOnline {
-            attemptP2PConnection(with: peerId, reason: "Requested connection repair")
+            let relayOnly = !hasHealthyGameConnection(to: peerId) && shouldRetryThroughRelay(with: peerId)
+            attemptP2PConnection(with: peerId, reason: "Requested connection repair", relayOnly: relayOnly)
         } else {
             cancelConnectionTimer(for: peerId)
             cancelIceDisconnectionTimer(for: peerId)
@@ -444,10 +444,11 @@ extension GameManager {
         connectionManager.onError = { [weak self] peerId, error in
             guard let self else { return }
             logger.log("P2P error with \(peerId.rawValue): \(error.localizedDescription)")
+            let relayOnly = self.shouldRetryThroughRelay(with: peerId)
             self.connectionManager.closeConnection(for: peerId)
             self.updatePlayerConnectionPhase(playerId: peerId, phase: .failed)
             self.scheduleCatchUp(reason: "Game data channel lost", force: true)
-            self.scheduleReconnectAttempt(for: peerId, reason: "P2P error", fallbackPhase: .failed)
+            self.scheduleReconnectAttempt(for: peerId, reason: "P2P error", fallbackPhase: .failed, relayOnly: relayOnly)
         }
 
         connectionManager.onIceConnectionStateChanged = { [weak self] peerId, newState in
@@ -548,20 +549,16 @@ extension GameManager {
         connectionAttemptTimers[peerId]?.invalidate()
         
         logger.logRTC("GM: Starting \(timeout)s connection timer for \(peerId.rawValue) (phase: \(timedOutPhase.rawValue)).")
-        let timer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] firedTimer in
             Task { @MainActor in
-                guard let strongSelf = self,
-                      let player = strongSelf.gameState.players.first(where: { $0.id == peerId }),
-                      player.connectionPhase == timedOutPhase else {
-                    logger.logRTC("GM: Connection timer fired for \(peerId.rawValue) (was in \(timedOutPhase.rawValue)), but state already changed or self deallocated. Ignoring.")
-                    self?.connectionAttemptTimers.removeValue(forKey: peerId) // Clean up entry
-                    return
-                }
+                guard let self, self.connectionAttemptTimers[peerId] === firedTimer,
+                      self.gameState.getPlayer(by: peerId).connectionPhase == timedOutPhase else { return }
                 logger.logRTC("GM: Connection timer FIRED for \(peerId.rawValue) (phase: \(timedOutPhase.rawValue)).")
-                strongSelf.handleConnectionTimeout(for: peerId, timedOutPhase: timedOutPhase)
+                self.handleConnectionTimeout(for: peerId, timedOutPhase: timedOutPhase)
             }
         }
         connectionAttemptTimers[peerId] = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
     
     private func cancelConnectionTimer(for peerId: PlayerId) {
@@ -576,6 +573,7 @@ extension GameManager {
     @MainActor
     private func handleConnectionTimeout(for peerId: PlayerId, timedOutPhase: P2PConnectionPhase) {
         logger.log("GM: Handling connection TIMEOUT for \(peerId.rawValue). Player was in phase: \(timedOutPhase.rawValue).")
+        let relayOnly = [.exchangingNetworkInfo, .connecting].contains(timedOutPhase) && shouldRetryThroughRelay(with: peerId)
         
         // Mark as failed first
         updatePlayerConnectionPhase(playerId: peerId, phase: .failed) // This will also cancel the timer
@@ -584,7 +582,13 @@ extension GameManager {
         connectionManager.closeConnection(for: peerId)
         
         // A peer may already be publishing the next offer. Leave its document intact.
-        scheduleReconnectAttempt(for: peerId, reason: "Connection timeout", fallbackPhase: .disconnected)
+        scheduleReconnectAttempt(for: peerId, reason: "Connection timeout", fallbackPhase: .disconnected, relayOnly: relayOnly)
+    }
+
+    private func shouldRetryThroughRelay(with peerId: PlayerId) -> Bool {
+        // Give TURN a dedicated attempt after a transport failure. If that fails,
+        // the next retry can use all available candidates again.
+        connectionManager.gameConnection(for: peerId)?.configuration.iceTransportPolicy == .all
     }
 
     @MainActor
@@ -690,7 +694,7 @@ extension GameManager {
             // Peer came online or is confirmed online.
             // Only attempt connection if currently idle, failed, or disconnected from P2P.
             let currentPhase = player.connectionPhase
-            if currentPhase == .idle || currentPhase == .failed || currentPhase == .disconnected {
+            if [.idle, .failed, .disconnected].contains(currentPhase), p2pReconnectTasks[peerId] == nil {
                 logger.logRTC("Peer \(peerId.rawValue) is online and in phase '\(currentPhase.rawValue)'. Attempting P2P connection.")
                 resetReconnectRetries(for: peerId)
                 attemptP2PConnection(with: peerId, reason: "peer presence online")
@@ -723,7 +727,7 @@ extension GameManager {
     }
     
     @MainActor
-    private func attemptP2PConnection(with peerId: PlayerId, reason: String) {
+    private func attemptP2PConnection(with peerId: PlayerId, reason: String, relayOnly: Bool = false) {
         let localPlayerId = PlayerId(rawValue: preferences.playerId)!
         let player = gameState.getPlayer(by: peerId) // Get the player object
 
@@ -740,10 +744,10 @@ extension GameManager {
 
         if iShouldOffer {
             let attemptId = newP2PAttemptId(for: peerId, reason: reason)
-            logger.debug("\(localPlayerId.rawValue) is designated offerer to \(peerId.rawValue). Creating an offer...")
+            logger.debug("\(localPlayerId.rawValue) is designated offerer to \(peerId.rawValue). Creating an offer (relay only: \(relayOnly)).")
             self.updatePlayerConnectionPhase(playerId: peerId, phase: .offering)
 
-            connectionManager.createOffer(to: peerId) { [weak self] _, result in
+            connectionManager.createOffer(to: peerId, relayOnly: relayOnly) { [weak self] _, result in
                 Task { @MainActor in
                     guard let self, self.isCurrentNegotiation(attemptId, with: peerId) else { return }
                     do {
@@ -777,12 +781,14 @@ extension GameManager {
         cancelIceDisconnectionTimer(for: peerId)
 
         logger.logRTC("GM: Starting \(iceDisconnectionRecoveryTimeout)s ICE disconnection recovery timer for \(peerId.rawValue).")
-        let timer = Timer.scheduledTimer(withTimeInterval: iceDisconnectionRecoveryTimeout, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: iceDisconnectionRecoveryTimeout, repeats: false) { [weak self] firedTimer in
             Task { @MainActor in
-                self?.handleIceDisconnectionTimeout(for: peerId)
+                guard let self, self.iceDisconnectionTimers[peerId] === firedTimer else { return }
+                self.handleIceDisconnectionTimeout(for: peerId)
             }
         }
         iceDisconnectionTimers[peerId] = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     @MainActor
@@ -811,6 +817,7 @@ extension GameManager {
 
         logger.logRTC("GM: ICE Disconnection TIMEOUT for \(peerId.rawValue). ICE did not recover from .disconnected state. Marking as failed.")
         iceDisconnectionTimers.removeValue(forKey: peerId) // Remove the fired timer
+        let relayOnly = shouldRetryThroughRelay(with: peerId)
 
         // Treat as a full P2P failure for this peer
         updatePlayerConnectionPhase(playerId: peerId, phase: .failed) // This will also cancel other timers
@@ -818,7 +825,7 @@ extension GameManager {
 
         // Optionally, attempt to reconnect if peer is still "online" according to Firebase Presence
         if player.firebasePresenceOnline {
-            scheduleReconnectAttempt(for: peerId, reason: "ICE disconnection timeout", fallbackPhase: .disconnected)
+            scheduleReconnectAttempt(for: peerId, reason: "ICE disconnection timeout", fallbackPhase: .disconnected, relayOnly: relayOnly)
         } else {
             logger.logRTC("GM: ICE Disconnection Timeout - Peer \(peerId.rawValue) is not Firebase-online. Will not auto-retry P2P now.")
         }

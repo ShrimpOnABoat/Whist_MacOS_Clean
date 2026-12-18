@@ -60,9 +60,7 @@ class P2PConnectionManager: NSObject {
         return RTCPeerConnectionFactory(encoderFactory: encoderFactory, decoderFactory: decoderFactory)
     }()
 
-    private lazy var config = Self.makeRTCConfiguration()
-
-    static func makeRTCConfiguration() -> RTCConfiguration {
+    static func makeRTCConfiguration(iceTransportPolicy: RTCIceTransportPolicy = .all) -> RTCConfiguration {
         let config = RTCConfiguration()
         config.iceServers = [
             RTCIceServer(urlStrings: ["stun:stun.relay.metered.ca:80"]),
@@ -88,7 +86,7 @@ class P2PConnectionManager: NSObject {
             )
         ]
         config.sdpSemantics = .unifiedPlan
-        config.iceTransportPolicy = .all
+        config.iceTransportPolicy = iceTransportPolicy
         return config
     }
 
@@ -99,13 +97,14 @@ class P2PConnectionManager: NSObject {
 
     /// Creates or returns an existing RTCPeerConnection for the given peerId,
     /// sets this class as its delegate, and initializes a data channel.
-    func makePeerConnection(for peerId: PlayerId) -> RTCPeerConnection {
+    private func makePeerConnection(for peerId: PlayerId, relayOnly: Bool = false) -> RTCPeerConnection {
         if let pc = stateQueue.sync(execute: { peerConnections[peerId] }) {
              if stateQueue.sync(execute: { outgoingDataChannels[peerId] == nil }) {
                  createAndStoreOutgoingDataChannel(for: peerId, on: pc)
              }
             return pc
         }
+        let config = Self.makeRTCConfiguration(iceTransportPolicy: relayOnly ? .relay : .all)
         guard let pc = factory.peerConnection(with: config, constraints: constraints, delegate: self) else {
             logger.fatalErrorAndLog("P2PConnectionManager: failed to create RTCPeerConnection")
         }
@@ -162,9 +161,9 @@ class P2PConnectionManager: NSObject {
         channelsAndConnections.2.forEach { $0.close() }
     }
 
-    func createOffer(to peerId: PlayerId, completion: @escaping (PlayerId, Result<RTCSessionDescription, Error>) -> Void) {
+    func createOffer(to peerId: PlayerId, relayOnly: Bool, completion: @escaping (PlayerId, Result<RTCSessionDescription, Error>) -> Void) {
         logger.logRTC("CALLED for peer \(peerId.rawValue)")
-        let connection = makePeerConnection(for: peerId)
+        let connection = makePeerConnection(for: peerId, relayOnly: relayOnly)
 
         connection.offer(for: constraints) { [weak self] (sdp: RTCSessionDescription?, error: Error?) in
             guard self != nil else {
@@ -208,7 +207,7 @@ class P2PConnectionManager: NSObject {
 
         // Ensure remote description is set before creating answer (moved from original setRemoteDescription logic for clarity)
          connection.setRemoteDescription(remoteSDP) { [weak self] error in
-             guard let strongSelf = self, strongSelf.existingPeerConnection(for: peerId) === connection else { return }
+             guard let strongSelf = self, strongSelf.gameConnection(for: peerId) === connection else { return }
              if let error = error {
                  logger.log("P2PCM: createAnswer: FAILED setting remote description (offer) for \(peerId.rawValue): \(error.localizedDescription)")
                  completion(peerId, .failure(error))
@@ -251,10 +250,10 @@ class P2PConnectionManager: NSObject {
     }
 
     func setRemoteDescription(for peerId: PlayerId, _ sdp: RTCSessionDescription, completion: @escaping (Error?) -> Void) {
-        let pc = existingPeerConnection(for: peerId) ?? makePeerConnection(for: peerId)
+        let pc = gameConnection(for: peerId) ?? makePeerConnection(for: peerId)
 
         pc.setRemoteDescription(sdp) { [weak self] error in
-            guard let self, self.existingPeerConnection(for: peerId) === pc else { return }
+            guard let self, self.gameConnection(for: peerId) === pc else { return }
 
             if let error = error {
                  logger.log("Error setting remote description for \(peerId): \(error)")
@@ -268,7 +267,7 @@ class P2PConnectionManager: NSObject {
     }
 
     func addIceCandidate(_ candidate: RTCIceCandidate, for peerId: PlayerId, completion: ((Error?) -> Void)? = nil) {
-        guard let pc = existingPeerConnection(for: peerId) else {
+        guard let pc = gameConnection(for: peerId) else {
              logger.logRTC("addIceCandidate: No peer connection found for \(peerId). Buffering remote candidate.")
              stateQueue.sync {
                  earlyRemoteCandidates[peerId, default: []].append(candidate)
@@ -386,10 +385,10 @@ class P2PConnectionManager: NSObject {
     }
 
     func signalingState(for peerId: PlayerId) -> RTCSignalingState? {
-        existingPeerConnection(for: peerId)?.signalingState
+        gameConnection(for: peerId)?.signalingState
     }
 
-    private func existingPeerConnection(for peerId: PlayerId) -> RTCPeerConnection? {
+    func gameConnection(for peerId: PlayerId) -> RTCPeerConnection? {
         stateQueue.sync { peerConnections[peerId] }
     }
 
