@@ -108,7 +108,7 @@ class ScoresManager {
         }
     }
 
-    func loadScores(for year: Int? = Calendar.current.component(.year, from: Date())) async throws -> [GameScore] {
+    func loadScores(for year: Int? = Calendar.current.component(.year, from: scorePlayingDay(for: Date()))) async throws -> [GameScore] {
         do {
             let scores = try await firebaseService.loadScores(for: year)
             logger.log("✅ Successfully loaded \(scores.count) scores from Firebase\(year == nil ? "" : " for year \(year!)").")
@@ -119,7 +119,7 @@ class ScoresManager {
         }
     }
 
-    func loadScoresSafely(for year: Int? = Calendar.current.component(.year, from: Date())) async -> [GameScore] {
+    func loadScoresSafely(for year: Int? = Calendar.current.component(.year, from: scorePlayingDay(for: Date()))) async -> [GameScore] {
         do {
             return try await loadScores(for: year)
         } catch {
@@ -141,17 +141,18 @@ class ScoresManager {
     func findLoser() async -> Loser? {
         let now = Date()
         let calendar = Calendar.current
-        let scores = await loadScoresSafely(for: calendar.component(.year, from: now))
+        let scores = await loadScoresSafely(for: calendar.component(.year, from: scorePlayingDay(for: now, calendar: calendar)))
         return Self.findLoser(in: scores, asOf: now, calendar: calendar)
     }
 
     static func findLoser(in scores: [GameScore], asOf date: Date, calendar: Calendar = .current) -> Loser? {
-        let year = calendar.component(.year, from: date)
+        let playingDay = scorePlayingDay(for: date, calendar: calendar)
+        let year = calendar.component(.year, from: playingDay)
         let scores = scores.filter {
-            $0.tournamentID == nil && calendar.component(.year, from: $0.date) == year
+            $0.tournamentID == nil && calendar.component(.year, from: scorePlayingDay(for: $0.date, calendar: calendar)) == year
         }
         guard !scores.isEmpty else { return nil }
-        let currentMonth = calendar.component(.month, from: date)
+        let currentMonth = calendar.component(.month, from: playingDay)
 
         let calculatePlayerPoints: ([GameScore]) -> [String: Int] = { games in
             var points: [String: Int] = ["gg": 0, "dd": 0, "toto": 0]
@@ -166,7 +167,7 @@ class ScoresManager {
 
         let getGamesForMonth: (Int) -> [GameScore] = { month in
             return scores.filter {
-                let gameMonth = calendar.component(.month, from: $0.date)
+                let gameMonth = calendar.component(.month, from: scorePlayingDay(for: $0.date, calendar: calendar))
                 return gameMonth == month
             }
         }

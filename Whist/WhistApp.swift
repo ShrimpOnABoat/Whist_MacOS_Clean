@@ -105,6 +105,7 @@ struct WhistApp: App {
                 .environmentObject(gameManager)
                 .environmentObject(preferences)
         }
+        .defaultSize(width: 850, height: 740)
         .commandsRemoved()
     }
 }

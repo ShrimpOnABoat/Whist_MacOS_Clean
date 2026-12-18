@@ -299,18 +299,22 @@ class FirebaseService: GameActionStore {
     func loadScores(for year: Int? = nil) async throws -> [GameScore] {
         var query: Query = db.collection(scoresCollection)
             .order(by: "date", descending: true)
-        
+        let calendar = Calendar.current
+
         if let year = year,
-           let calendar = Optional(Calendar.current),
            let startDate = calendar.date(from: DateComponents(year: year, month: 1, day: 1)),
-           let endDate = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1)) {
+           let endDate = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1, hour: scoreDayCutoffHour)) {
+            // Include games from New Year's Eve that finished before the morning cutoff.
             query = query.whereField("date", isGreaterThanOrEqualTo: startDate)
                 .whereField("date", isLessThan: endDate)
         }
-        
+
         let snapshot = try await query.getDocuments()
         let scores = snapshot.documents.compactMap { document -> GameScore? in
             try? document.data(as: GameScore.self)
+        }.filter { score in
+            guard let year else { return true }
+            return calendar.component(.year, from: scorePlayingDay(for: score.date, calendar: calendar)) == year
         }
         logger.log("Successfully loaded \(scores.count) scores\(year == nil ? "" : " for year \(year!)").")
         return scores

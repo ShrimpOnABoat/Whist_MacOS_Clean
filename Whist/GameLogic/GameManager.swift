@@ -186,10 +186,10 @@ class GameManager: ObservableObject {
     }
 
     func refreshAnnualChampion() async {
-        let year = Calendar.current.component(.year, from: Date()) - 1
+        let year = Calendar.current.component(.year, from: scorePlayingDay(for: Date())) - 1
         guard loadedAnnualChampionYear != year, loadingAnnualChampionYear != year else { return }
 
-        // An old title must not remain visible when the calendar year changes.
+        // An old title must not remain visible when the playing year changes.
         if annualChampion?.year != year {
             annualChampion = nil
         }
